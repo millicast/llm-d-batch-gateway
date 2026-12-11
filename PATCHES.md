@@ -39,5 +39,6 @@ starts at upstream's tag `v1.1.0` (aa4af7c). `main` stays upstream's. Each patch
   is on. The tick is fixed at 1 s. The chart renders all five.
 - **Depends on:** patches 2 and 14.
 - **Files:** `internal/util/semaphore/aimd.go` (`ApplyHookShare`), `internal/util/semaphore/hookshare.go`,
-  `internal/processor/worker/worker.go` (the ticker), `pkg/clients/http/http_client.go` (`TryCounts`),
-  `pkg/clients/inference/inference_client_impl.go`, `internal/processor/config/config.go`, the chart.
+  `internal/processor/worker/worker.go` (the ticker; a warning when a client cannot count),
+  `pkg/clients/http/http_client.go` (`TryCounts`), `pkg/clients/inference/inference_client_interface.go`
+  (`TryCounter`), `pkg/clients/inference/inference_client_impl.go`, `internal/processor/config/config.go`, the chart.
