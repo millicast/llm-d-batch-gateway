@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -581,76 +582,125 @@ func TestRetryAfter_429WithoutHeader(t *testing.T) {
 	}
 }
 
-// TestRetryAfter_5xxUsesFasterBackoff verifies that the retryAfter function
-// uses a lower max-backoff cap for transient 502/503/504 (maxBackoff/2) than
-// for other 5xx errors (maxBackoff).
-func TestRetryAfter_5xxUsesFasterBackoff(t *testing.T) {
+// TestRetryAfter_GrowingWaits verifies that every retryable outcome waits
+// initial × growth^(n-1) within ±50%, raised to a longer Retry-After on a
+// 429 or 503, with no floor and no cap unless MaxBackoff is set.
+func TestRetryAfter_GrowingWaits(t *testing.T) {
 	const (
-		initialBackoff = 1 * time.Second
-		maxBackoff     = 60 * time.Second
+		initial = 5 * time.Second
+		draws   = 100
 	)
 
-	retryAfter := newRetryAfterFunc(initialBackoff, maxBackoff)
-
-	makeResp := func(statusCode, attempt int) *resty.Response {
-		return &resty.Response{
-			Request:     &resty.Request{Attempt: attempt},
-			RawResponse: &http.Response{StatusCode: statusCode, Header: http.Header{}},
+	newClient := func(t *testing.T, cfg Config) *HTTPClient {
+		t.Helper()
+		cfg.BaseURL = "http://localhost:8000"
+		cfg.MaxRetries = 6
+		cfg.InitialBackoff = initial
+		c, err := NewHTTPClient(cfg, testLogger(t))
+		if err != nil {
+			t.Fatalf("NewHTTPClient failed: %v", err)
 		}
+		return c
 	}
 
-	transientCodes := []int{
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout,
+	makeResp := func(statusCode, attempt int, retryAfter string) *resty.Response {
+		resp := &resty.Response{Request: &resty.Request{Attempt: attempt}}
+		if statusCode != 0 {
+			h := http.Header{}
+			if retryAfter != "" {
+				h.Set("Retry-After", retryAfter)
+			}
+			resp.RawResponse = &http.Response{StatusCode: statusCode, Header: h}
+		}
+		return resp
 	}
 
-	// The jitter factor is 0.5, so the max returned value for a capped
-	// interval is max * (1 + 0.5) = max * 1.5.
-	transientCeiling := maxBackoff / 2 * 3 / 2 // maxBackoff/2 with +50% jitter
-	standardCeiling := maxBackoff * 3 / 2      // maxBackoff with +50% jitter
+	wait := func(t *testing.T, c *HTTPClient, resp *resty.Response) time.Duration {
+		t.Helper()
+		d, err := c.client.RetryAfter(c.client, resp)
+		if err != nil {
+			t.Fatalf("RetryAfter error: %v", err)
+		}
+		return d
+	}
 
-	for _, code := range transientCodes {
-		t.Run(fmt.Sprintf("status_%d_capped_at_half_max", code), func(t *testing.T) {
-			for attempt := 1; attempt <= 10; attempt++ {
-				d, _ := retryAfter(nil, makeResp(code, attempt))
-				if d > transientCeiling {
-					t.Errorf("attempt %d: %d backoff %v exceeds transient ceiling %v",
-						attempt, code, d, transientCeiling)
+	// within allows 1ns for the backoff library's interval rounding.
+	within := func(d, centre time.Duration) bool {
+		return d >= centre/2-1 && d <= centre*3/2+1
+	}
+
+	t.Run("every retryable outcome waits initial x 2^(n-1) within 50%", func(t *testing.T) {
+		c := newClient(t, Config{})
+		outcomes := []struct {
+			name   string
+			status int
+		}{
+			{"429", http.StatusTooManyRequests},
+			{"500", http.StatusInternalServerError},
+			{"502", http.StatusBadGateway},
+			{"503", http.StatusServiceUnavailable},
+			{"504", http.StatusGatewayTimeout},
+			{"network error", 0},
+		}
+		for _, o := range outcomes {
+			for n := 1; n <= 6; n++ {
+				centre := initial << (n - 1)
+				for range draws {
+					if d := wait(t, c, makeResp(o.status, n, "")); !within(d, centre) {
+						t.Fatalf("%s attempt %d: wait %v outside [%v, %v]", o.name, n, d, centre/2, centre*3/2)
+					}
 				}
 			}
-		})
-	}
+		}
+	})
 
-	t.Run("status_500_reaches_higher_cap", func(t *testing.T) {
-		// At high attempt counts, 500 should sometimes exceed the transient
-		// ceiling since its cap is maxBackoff (not maxBackoff/2).
-		// Run enough iterations to observe this with high probability.
-		var exceeded bool
-		for range 200 {
-			d, _ := retryAfter(nil, makeResp(http.StatusInternalServerError, 10))
-			if d > transientCeiling {
-				exceeded = true
-				break
+	t.Run("Retry-After raises the wait on 429 and 503", func(t *testing.T) {
+		c := newClient(t, Config{})
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+			if d := wait(t, c, makeResp(status, 1, "120")); d != 120*time.Second {
+				t.Errorf("status %d with Retry-After 120: wait %v, want 120s", status, d)
+			}
+			for range draws {
+				if d := wait(t, c, makeResp(status, 1, "1")); !within(d, initial) {
+					t.Fatalf("status %d with Retry-After 1: wait %v outside [2.5s, 7.5s]", status, d)
+				}
 			}
 		}
-		if !exceeded {
-			t.Errorf("500 backoff at high attempt never exceeded transient ceiling %v; "+
-				"expected it to reach up to %v", transientCeiling, standardCeiling)
+	})
+
+	t.Run("no floor and no cap by default", func(t *testing.T) {
+		c := newClient(t, Config{})
+		if c.client.RetryWaitTime != 0 {
+			t.Errorf("RetryWaitTime = %v, want 0", c.client.RetryWaitTime)
+		}
+		if c.client.RetryMaxWaitTime != time.Duration(math.MaxInt64) {
+			t.Errorf("RetryMaxWaitTime = %v, want MaxInt64", c.client.RetryMaxWaitTime)
+		}
+	})
+
+	t.Run("BackoffGrowth 3 grows the wait by 3 per retry", func(t *testing.T) {
+		c := newClient(t, Config{BackoffGrowth: 3})
+		centre := initial
+		for n := 1; n <= 4; n++ {
+			for range draws {
+				if d := wait(t, c, makeResp(http.StatusInternalServerError, n, "")); !within(d, centre) {
+					t.Fatalf("attempt %d: wait %v outside [%v, %v]", n, d, centre/2, centre*3/2)
+				}
+			}
+			centre *= 3
 		}
 	})
 }
 
 // TestRetryAfter_503HonorsRetryAfterHeader verifies that a 503 carrying a
-// Retry-After header waits the server-specified delay instead of the fast
-// transient backoff, while 502/504 keep the fast backoff.
+// Retry-After header waits the server-specified delay, while 502/504 ignore it.
 func TestRetryAfter_503HonorsRetryAfterHeader(t *testing.T) {
 	const (
 		initialBackoff = 1 * time.Second
 		maxBackoff     = 60 * time.Second
 	)
 
-	retryAfter := newRetryAfterFunc(initialBackoff, maxBackoff)
+	retryAfter := newRetryAfterFunc(initialBackoff, 2, maxBackoff)
 
 	makeResp := func(statusCode int, retryAfterHeader string) *resty.Response {
 		h := http.Header{}
@@ -682,20 +732,17 @@ func TestRetryAfter_503HonorsRetryAfterHeader(t *testing.T) {
 		}
 	})
 
-	t.Run("503 with zero maps to the minimum", func(t *testing.T) {
+	t.Run("503 with zero falls back to the computed backoff", func(t *testing.T) {
 		d, _ := retryAfter(nil, makeResp(http.StatusServiceUnavailable, "0"))
-		if d != time.Nanosecond {
-			t.Errorf("expected 1ns (clamped by resty to InitialBackoff), got %v", d)
+		if d < initialBackoff/2 || d > initialBackoff*3/2 {
+			t.Errorf("expected first-attempt backoff in [%v, %v], got %v", initialBackoff/2, initialBackoff*3/2, d)
 		}
 	})
 
-	// The transient ceiling with +50% jitter, as in TestRetryAfter_5xxUsesFasterBackoff.
-	transientCeiling := maxBackoff / 2 * 3 / 2
-
-	t.Run("503 with invalid header falls back to transient backoff", func(t *testing.T) {
+	t.Run("503 with invalid header falls back to the computed backoff", func(t *testing.T) {
 		d, _ := retryAfter(nil, makeResp(http.StatusServiceUnavailable, "soon"))
-		if d <= 0 || d > transientCeiling {
-			t.Errorf("expected transient backoff in (0, %v], got %v", transientCeiling, d)
+		if d < initialBackoff/2 || d > initialBackoff*3/2 {
+			t.Errorf("expected first-attempt backoff in [%v, %v], got %v", initialBackoff/2, initialBackoff*3/2, d)
 		}
 	})
 
@@ -705,7 +752,7 @@ func TestRetryAfter_503HonorsRetryAfterHeader(t *testing.T) {
 			// far below the 45s the header asks for.
 			d, _ := retryAfter(nil, makeResp(code, "45"))
 			if d <= 0 || d > initialBackoff*3/2 {
-				t.Errorf("expected first-attempt transient backoff, got %v", d)
+				t.Errorf("expected first-attempt backoff, got %v", d)
 			}
 		})
 	}

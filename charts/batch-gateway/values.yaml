@@ -487,7 +487,8 @@ processor:
     #   requestTimeout: "5m"
     #   maxRetries: 3
     #   initialBackoff: "1s"
-    #   maxBackoff: "60s"
+    #   backoffGrowth: 2              # growth of the retry wait per retry (default 2)
+    #   maxBackoff: "60s"             # optional cap on the retry wait; omit for no cap
     #   tlsInsecureSkipVerify: false   # testing only; prefer tlsCaCertFile for private CAs
     #   tlsCaCertFile: ""             # in-container path; mount PEM via processor.volumes / volumeMounts
     #   tlsClientCertFile: ""         # mTLS client cert PEM path (set with tlsClientKeyFile)
@@ -506,7 +507,8 @@ processor:
     #     requestTimeout: "5m"
     #     maxRetries: 3
     #     initialBackoff: "1s"
-    #     maxBackoff: "60s"
+    #     backoffGrowth: 2            # growth of the retry wait per retry (default 2)
+    #     maxBackoff: "60s"           # optional cap on the retry wait; omit for no cap
     #     tlsInsecureSkipVerify: false
     #     tlsCaCertFile: ""
     #     tlsClientCertFile: ""

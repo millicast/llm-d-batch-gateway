@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -42,11 +43,6 @@ const (
 	HeaderDroppedReason   string = "x-llm-d-request-dropped-reason"
 
 	DroppedReasonTTLExpired = "rejected-ttl-expired"
-
-	// rateLimitBackoffMultiplier scales the initial backoff for 429 responses.
-	// A 429 means the server explicitly asks the client to slow down, so we
-	// back off harder than for transient 5xx errors.
-	rateLimitBackoffMultiplier = 3
 )
 
 type capacityRetryKeyType struct{}
@@ -101,10 +97,11 @@ type Config struct {
 	TLSMaxVersion         uint16 // Maximum TLS version (default: 0 = no max, use latest)
 
 	// Retry configuration (optional, set MaxRetries > 0 to enable)
-	// Uses resty's built-in exponential backoff with jitter
+	// Uses exponential backoff with jitter
 	MaxRetries     int           // Maximum number of retry attempts (default: 0 = disabled)
-	InitialBackoff time.Duration // Initial/minimum retry wait time (default: 1 second)
-	MaxBackoff     time.Duration // Maximum retry wait time (default: 60 seconds)
+	InitialBackoff time.Duration // Wait before the first retry (default: 1 second)
+	BackoffGrowth  float64       // Growth of the wait per retry (default: 2)
+	MaxBackoff     time.Duration // Optional cap on the retry wait (default: 0 = no cap)
 }
 
 // NewHTTPClient creates a new HTTP client
@@ -125,8 +122,8 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 		if config.InitialBackoff == 0 {
 			config.InitialBackoff = 1 * time.Second
 		}
-		if config.MaxBackoff == 0 {
-			config.MaxBackoff = 60 * time.Second
+		if config.BackoffGrowth == 0 {
+			config.BackoffGrowth = 2
 		}
 	}
 
@@ -173,10 +170,16 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 
 	// Configure retry only if enabled
 	if config.MaxRetries > 0 {
+		// resty clamps every wait to [RetryWaitTime, RetryMaxWaitTime]: no floor,
+		// and no cap unless MaxBackoff is set (a negative max would read as 2^31-1 ns).
+		maxWait := time.Duration(math.MaxInt64)
+		if config.MaxBackoff > 0 {
+			maxWait = config.MaxBackoff
+		}
 		client.SetRetryCount(config.MaxRetries).
-			SetRetryWaitTime(config.InitialBackoff).                                   // Min wait time between retries
-			SetRetryMaxWaitTime(config.MaxBackoff).                                    // Max wait time between retries
-			SetRetryAfter(newRetryAfterFunc(config.InitialBackoff, config.MaxBackoff)) // Status-code-aware backoff
+			SetRetryWaitTime(0).
+			SetRetryMaxWaitTime(maxWait).
+			SetRetryAfter(newRetryAfterFunc(config.InitialBackoff, config.BackoffGrowth, config.MaxBackoff))
 
 		// Retry condition: retry on server errors, rate limits, and network errors.
 		// Exception: 429/503 with x-llm-d-request-dropped-reason: rejected-ttl-expired
@@ -332,54 +335,39 @@ func MapStatusCodeToCategory(statusCode int) ErrorCategory {
 	}
 }
 
-// newRetryAfterFunc returns a resty RetryAfterFunc that differentiates retry
-// delays by HTTP status code:
-//   - 429 or 503 with Retry-After header: use the server-specified delay (0 retries as fast as InitialBackoff allows)
-//   - 429 without Retry-After: use a longer backoff (rateLimitBackoffMultiplier × initialBackoff)
-//   - 502/503/504 without Retry-After: transient failures, faster retry targeting ~maxBackoff/2 (jitter may exceed)
-//   - other 5xx: standard exponential backoff
+// newRetryAfterFunc returns a resty RetryAfterFunc. The wait before retry n
+// (n is the attempt that just failed, 1 on the first try) is
+// initialBackoff × growth^(n-1), drawn uniformly within ±50% of itself, then
+// raised to the Retry-After of a 429 or 503 if that is longer. The same rule
+// applies to every retryable outcome (429, 5xx, network error); other statuses
+// ignore Retry-After, and Retry-After itself is never jittered.
 //
 // RFC 9110 defines Retry-After on 503 the same way RFC 6585 does on 429: the
 // server tells the client how long it expects to be unavailable. Ignoring it
 // on a 503 would spend every retry inside that window and fail a request the
 // server asked us to resend later.
-//
-// Resty clamps the returned delay to [InitialBackoff, MaxBackoff].
-func newRetryAfterFunc(initialBackoff, maxBackoff time.Duration) func(*resty.Client, *resty.Response) (time.Duration, error) {
+func newRetryAfterFunc(initialBackoff time.Duration, growth float64, maxBackoff time.Duration) func(*resty.Client, *resty.Response) (time.Duration, error) {
 	return func(_ *resty.Client, resp *resty.Response) (time.Duration, error) {
-		if resp == nil {
-			return computeBackoff(1, initialBackoff, maxBackoff), nil
+		if resp == nil || resp.Request == nil {
+			return computeBackoff(1, initialBackoff, growth, maxBackoff), nil
 		}
 
-		switch resp.StatusCode() {
-		case http.StatusTooManyRequests: // 429
-			if d, ok := serverRetryAfter(resp); ok {
-				return d, nil
+		d := computeBackoff(resp.Request.Attempt, initialBackoff, growth, maxBackoff)
+		if resp.RawResponse != nil {
+			switch resp.StatusCode() {
+			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+				if ra, ok := serverRetryAfter(resp); ok && ra > d {
+					return ra, nil
+				}
 			}
-			// No usable header — use longer backoff
-			return computeBackoff(resp.Request.Attempt, rateLimitBackoffMultiplier*initialBackoff, maxBackoff), nil
-
-		case http.StatusServiceUnavailable: // 503
-			if d, ok := serverRetryAfter(resp); ok {
-				return d, nil
-			}
-			// No usable header: transient failure, retry faster
-			return computeBackoff(resp.Request.Attempt, initialBackoff, maxBackoff/2), nil
-
-		case http.StatusBadGateway, http.StatusGatewayTimeout: // 502, 504
-			// Transient failures — retry faster
-			return computeBackoff(resp.Request.Attempt, initialBackoff, maxBackoff/2), nil
-
-		default:
-			return computeBackoff(resp.Request.Attempt, initialBackoff, maxBackoff), nil
 		}
+		return d, nil
 	}
 }
 
 // serverRetryAfter returns the delay from the response's Retry-After header
 // and true when the header is present and parseable. Resty treats a returned
-// 0 as "use default algorithm", so Retry-After: 0 maps to 1ns, which resty
-// clamps to InitialBackoff.
+// 0 as "use default algorithm", so Retry-After: 0 maps to 1ns.
 func serverRetryAfter(resp *resty.Response) (time.Duration, bool) {
 	ra := resp.Header().Get("Retry-After")
 	if ra == "" {
@@ -396,15 +384,18 @@ func serverRetryAfter(resp *resty.Response) (time.Duration, bool) {
 }
 
 // computeBackoff uses cenkalti/backoff to calculate exponential backoff with
-// jitter for the given attempt number.
-func computeBackoff(attempt int, base, max time.Duration) time.Duration {
+// jitter for the given attempt number. A max <= 0 means no cap.
+func computeBackoff(attempt int, base time.Duration, growth float64, max time.Duration) time.Duration {
 	if attempt < 1 {
 		attempt = 1
+	}
+	if max <= 0 {
+		max = time.Duration(math.MaxInt64)
 	}
 	b := &cbackoff.ExponentialBackOff{
 		InitialInterval:     base,
 		MaxInterval:         max,
-		Multiplier:          2,
+		Multiplier:          growth,
 		RandomizationFactor: 0.5,
 	}
 	b.Reset()
@@ -418,8 +409,7 @@ func computeBackoff(attempt int, base, max time.Duration) time.Duration {
 // parseRetryAfter parses a Retry-After header value, which can be either
 // a number of seconds (e.g. "120") or an HTTP-date (e.g. "Thu, 01 Dec 1994 16:00:00 GMT").
 // Returns the parsed duration and true if successful, or (0, false) if unparsable.
-// A value of 0 seconds is valid and means "retry as soon as possible" (subject to
-// resty's InitialBackoff floor).
+// A value of 0 seconds is valid and means "retry as soon as possible".
 func parseRetryAfter(value string) (time.Duration, bool) {
 	// Try integer seconds first
 	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
