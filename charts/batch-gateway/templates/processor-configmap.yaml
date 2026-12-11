@@ -39,6 +39,11 @@ data:
         min: {{ .Values.processor.config.concurrency.aimd.min }}
         backoff_factor: {{ .Values.processor.config.concurrency.aimd.backoffFactor }}
         additive_increase: {{ .Values.processor.config.concurrency.aimd.additiveIncrease }}
+        hook_controller: {{ .Values.processor.config.concurrency.aimd.hookController }}
+        hook_hold_share: {{ .Values.processor.config.concurrency.aimd.hookHoldShare }}
+        hook_cut_share: {{ .Values.processor.config.concurrency.aimd.hookCutShare }}
+        hook_span: {{ .Values.processor.config.concurrency.aimd.hookSpan | quote }}
+        hook_cut_every: {{ .Values.processor.config.concurrency.aimd.hookCutEvery | quote }}
 
     terminate_on_observability_failure: {{ .Values.processor.config.terminateOnObservabilityFailure }}
     shutdown_timeout: {{ .Values.processor.config.shutdownTimeout | quote }}

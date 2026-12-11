@@ -28,8 +28,11 @@ import (
 	httpclient "github.com/llm-d/llm-d-batch-gateway/pkg/clients/http"
 )
 
-// Compile-time check: InferenceHTTPClient implements InferenceClient.
-var _ InferenceClient = (*InferenceHTTPClient)(nil)
+// Compile-time checks: InferenceHTTPClient implements InferenceClient and TryCounter.
+var (
+	_ InferenceClient = (*InferenceHTTPClient)(nil)
+	_ TryCounter      = (*InferenceHTTPClient)(nil)
+)
 
 // InferenceHTTPClient wraps the generic HTTP client and implements InferenceClient interface
 type InferenceHTTPClient struct {
@@ -43,6 +46,12 @@ func NewInferenceClient(config *HTTPClientConfig, logger logr.Logger) (*Inferenc
 		return nil, err
 	}
 	return &InferenceHTTPClient{client: client}, nil
+}
+
+// TryCounts returns the tries the client has sent (first tries and retries) and
+// how many of them got a 429 response.
+func (c *InferenceHTTPClient) TryCounts() (tries, refused int64) {
+	return c.client.TryCounts()
 }
 
 // Generate makes an inference request with automatic retry logic

@@ -160,6 +160,9 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'aimd:\n\s+enabled: true\n\s+min: 5\n\s+backoff_factor: 0.5\n\s+additive_increase: 1'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'hook_controller: false\n\s+hook_hold_share: 0.05\n\s+hook_cut_share: 0.2\n\s+hook_span: "5s"\n\s+hook_cut_every: "5s"'
 
   - it: should render the input-file disk budget configuration
     asserts:
@@ -192,7 +195,15 @@ tests:
           min: 3
           backoffFactor: 0.7
           additiveIncrease: 2
+          hookController: true
+          hookHoldShare: 0.1
+          hookCutShare: 0.3
+          hookSpan: "10s"
+          hookCutEvery: "2s"
     asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'hook_controller: true\n\s+hook_hold_share: 0.1\n\s+hook_cut_share: 0.3\n\s+hook_span: "10s"\n\s+hook_cut_every: "2s"'
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'global: 200'

@@ -75,6 +75,27 @@ type AIMDConfig struct {
 	// AdditiveIncrease is the number of concurrency slots added after a full
 	// window of consecutive successes per endpoint. Default: 1.
 	AdditiveIncrease int `yaml:"additive_increase"`
+
+	// HookController turns on the 429-share controller: each second it looks at
+	// the share of tries (first tries and retries) that got a 429 over
+	// HookSpan, and holds or cuts the endpoint's limit by it. Default: false.
+	HookController bool `yaml:"hook_controller"`
+
+	// HookHoldShare is the 429 share at or above which successes stop counting
+	// toward an increase. Default: 0.05.
+	HookHoldShare float64 `yaml:"hook_hold_share"`
+
+	// HookCutShare is the 429 share at or above which the limit is cut by
+	// BackoffFactor. Default: 0.20.
+	HookCutShare float64 `yaml:"hook_cut_share"`
+
+	// HookSpan is the span over which the 429 share is measured. A whole number
+	// of seconds, at least 1s. Default: 5s.
+	HookSpan time.Duration `yaml:"hook_span"`
+
+	// HookCutEvery is the minimum time between two cuts by the 429 share.
+	// Default: 5s.
+	HookCutEvery time.Duration `yaml:"hook_cut_every"`
 }
 
 // DispatchMode selects the inference dispatch backend.
@@ -459,6 +480,10 @@ func NewConfig() *ProcessorConfig {
 				Min:              5,
 				BackoffFactor:    0.5,
 				AdditiveIncrease: 1,
+				HookHoldShare:    0.05,
+				HookCutShare:     0.20,
+				HookSpan:         5 * time.Second,
+				HookCutEvery:     5 * time.Second,
 			},
 		},
 		NumWorkers:                 DefaultNumWorkers,
@@ -753,6 +778,24 @@ func (cc *ConcurrencyConfig) validate() error {
 		if cc.AIMD.Min > cc.PerEndpoint {
 			return fmt.Errorf("concurrency.aimd.min (%d) must be <= concurrency.per_endpoint (%d)", cc.AIMD.Min, cc.PerEndpoint)
 		}
+		if cc.AIMD.HookController {
+			if err := validateAIMDHook(cc.AIMD); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateAIMDHook(a AIMDConfig) error {
+	if a.HookHoldShare <= 0 || a.HookHoldShare > a.HookCutShare || a.HookCutShare > 1 {
+		return fmt.Errorf("concurrency.aimd: need 0 < hook_hold_share <= hook_cut_share <= 1, got %g and %g", a.HookHoldShare, a.HookCutShare)
+	}
+	if a.HookSpan < time.Second || a.HookSpan%time.Second != 0 {
+		return fmt.Errorf("concurrency.aimd.hook_span must be a whole number of seconds >= 1s, got %s", a.HookSpan)
+	}
+	if a.HookCutEvery <= 0 {
+		return fmt.Errorf("concurrency.aimd.hook_cut_every must be > 0")
 	}
 	return nil
 }

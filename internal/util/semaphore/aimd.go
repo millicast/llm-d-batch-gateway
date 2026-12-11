@@ -19,6 +19,7 @@ package semaphore
 import (
 	"math"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -36,6 +37,14 @@ type AIMDConfig struct {
 	BackoffFactor float64
 	// AdditiveIncrease is how many slots to add per successful window.
 	AdditiveIncrease int
+	// HookController turns on the 429-share controller (see ApplyHookShare).
+	HookController bool
+	// HookHoldShare is the 429 share at or above which successes stop counting.
+	HookHoldShare float64
+	// HookCutShare is the 429 share at or above which the limit is cut.
+	HookCutShare float64
+	// HookCutEvery is the minimum time between two cuts by the 429 share.
+	HookCutEvery time.Duration
 }
 
 // AIMDController implements Additive Increase / Multiplicative Decrease
@@ -61,10 +70,11 @@ type AIMDController struct {
 	successCount int
 	// sinceCut counts the results since the last applied cut; window is the
 	// limit that cut set (0 before any cut, so the first cut is always applied).
-	sinceCut int
-	window   int
-	setFn    func(int)
-	logger   logr.Logger
+	sinceCut    int
+	window      int
+	lastHookCut time.Time
+	setFn       func(int)
+	logger      logr.Logger
 }
 
 // NewAIMDController creates a controller that calls setFn whenever the
@@ -150,14 +160,57 @@ func (c *AIMDController) computeBackoffLimit(reason string) (int, bool) {
 }
 
 // RecordRetriedSuccess records a success that needed a capacity retry: it uses
-// up a window place, cuts nothing, does not count toward an increase and
-// resets the success count.
+// up a window place, cuts nothing and does not count toward an increase. It
+// resets the success count, unless the 429-share controller is on, which
+// carries that signal itself.
 func (c *AIMDController) RecordRetriedSuccess() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.sinceCut++
-	c.successCount = 0
+	if !c.cfg.HookController {
+		c.successCount = 0
+	}
+}
+
+// ApplyHookShare applies the 429-share controller to the share of tries that
+// got a 429 over the recent span, and reports whether it cut the limit.
+// At or above HookCutShare it cuts by BackoffFactor, paced by time only
+// (HookCutEvery since its last cut, not held by the window), resets the
+// success count and opens a window. Paced out, or at or above HookHoldShare,
+// it resets the success count. Below HookHoldShare it does nothing.
+func (c *AIMDController) ApplyHookShare(share float64, now time.Time) bool {
+	newLimit, cut := c.computeHookLimit(share, now)
+	if newLimit > 0 {
+		c.setFn(newLimit)
+	}
+	return cut
+}
+
+func (c *AIMDController) computeHookLimit(share float64, now time.Time) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	switch {
+	case share >= c.cfg.HookCutShare:
+		c.successCount = 0
+		if !c.lastHookCut.IsZero() && now.Sub(c.lastHookCut) < c.cfg.HookCutEvery {
+			return 0, false
+		}
+		oldLimit := c.limit
+		c.limit = max(c.cfg.MinLimit, int(math.Floor(float64(c.limit)*c.cfg.BackoffFactor)))
+		c.sinceCut = 0
+		c.window = c.limit
+		c.lastHookCut = now
+		if c.limit != oldLimit {
+			c.logger.V(logging.INFO).Info("AIMD decrease", "old", oldLimit, "new", c.limit, "reason", "hook_share", "share", share)
+			return c.limit, true
+		}
+		return 0, true
+	case share >= c.cfg.HookHoldShare:
+		c.successCount = 0
+	}
+	return 0, false
 }
 
 // Limit returns the current concurrency limit.

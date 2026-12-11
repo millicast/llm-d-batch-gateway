@@ -45,6 +45,54 @@ type endpointLimit struct {
 	sem   *semaphore.AdaptiveSemaphore
 	aimd  *semaphore.AIMDController
 	label string // human-readable endpoint identifier for metrics/logs
+
+	// hook and tryCounts feed the 429-share controller; both are nil when it
+	// is off or the client cannot count its tries.
+	hook      *semaphore.HookShare
+	tryCounts func() (tries, refused int64)
+}
+
+// hookTick runs one second of the 429-share controller for the endpoint.
+func (e *endpointLimit) hookTick(now time.Time) {
+	if e.hook == nil || e.aimd == nil {
+		return
+	}
+	tries, refused := e.tryCounts()
+	share := e.hook.Observe(tries, refused)
+	if e.aimd.ApplyHookShare(share, now) {
+		metrics.RecordAIMDDecrease(e.label, metrics.AIMDSignalHookShare)
+	}
+	metrics.SetAIMDConcurrencyLimit(e.label, float64(e.aimd.Limit()))
+}
+
+// hookTickAll runs one tick of the 429-share controller over all endpoints.
+func (p *Processor) hookTickAll(now time.Time) {
+	for _, ep := range p.endpointLimits {
+		ep.hookTick(now)
+	}
+}
+
+func (p *Processor) hasHooks() bool {
+	for _, ep := range p.endpointLimits {
+		if ep.hook != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// runHookTicker ticks the 429-share controller every second until ctx is done.
+func (p *Processor) runHookTicker(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			p.hookTickAll(now)
+		}
+	}
 }
 
 type Processor struct {
@@ -150,6 +198,20 @@ func (p *Processor) Run(ctx context.Context, onReady func()) error {
 		return err
 	}
 
+	if p.hasHooks() {
+		hookCtx, stopHook := context.WithCancel(ctx)
+		var hookWG sync.WaitGroup
+		hookWG.Add(1)
+		go func() {
+			defer hookWG.Done()
+			p.runHookTicker(hookCtx)
+		}()
+		defer func() {
+			stopHook()
+			hookWG.Wait()
+		}()
+	}
+
 	// If async inference is used (llm-d-async), set up a registry of ResultBroadcasters.
 	// These will propagate results from the async queues to the JobExecutor's individual result collectors.
 	// Unrouted deliveries are acknowledged only when the entry store proves no
@@ -218,6 +280,10 @@ func (p *Processor) initConcurrencyControls(logger logr.Logger, stopAccepting co
 					MaxLimit:         cc.PerEndpoint,
 					BackoffFactor:    cc.AIMD.BackoffFactor,
 					AdditiveIncrease: cc.AIMD.AdditiveIncrease,
+					HookController:   cc.AIMD.HookController,
+					HookHoldShare:    cc.AIMD.HookHoldShare,
+					HookCutShare:     cc.AIMD.HookCutShare,
+					HookCutEvery:     cc.AIMD.HookCutEvery,
 				},
 				cc.PerEndpoint,
 				func(limit int) { epSem.SetLimit(limit) },
@@ -225,15 +291,24 @@ func (p *Processor) initConcurrencyControls(logger logr.Logger, stopAccepting co
 			)
 			metrics.SetAIMDConcurrencyLimit(epLabel, float64(cc.PerEndpoint))
 		}
-		p.endpointLimits[client] = &endpointLimit{sem: epSem, aimd: epAIMD, label: epLabel}
+		ep := &endpointLimit{sem: epSem, aimd: epAIMD, label: epLabel}
+		if epAIMD != nil && cc.AIMD.HookController {
+			if counter, ok := client.(inference.TryCounter); ok {
+				ep.hook = semaphore.NewHookShare(int(cc.AIMD.HookSpan / time.Second))
+				ep.tryCounts = counter.TryCounts
+			} else {
+				logger.Info("WARNING: concurrency.aimd.hook_controller is on, but this endpoint's client cannot count its tries, so the 429-share controller is off for it", "endpoint", epLabel)
+			}
+		}
+		p.endpointLimits[client] = ep
 	}
 	const highCardinalityThreshold = 50
 	if cc.AIMD.Enabled && len(clients) > highCardinalityThreshold {
 		logger.Info("AIMD metrics may cause high cardinality: "+
-			"each endpoint creates up to 5 time series (1 gauge + 1 increase counter + 3 decrease counters by signal); "+
+			"each endpoint creates up to 6 time series (1 gauge + 1 increase counter + up to 4 decrease counters by signal); "+
 			"verify your TSDB can handle the load or reduce the number of distinct gateway endpoints in config",
 			"num_endpoints", len(clients),
-			"estimated_series", len(clients)*5,
+			"estimated_series", len(clients)*6,
 		)
 	}
 	logger.V(logging.INFO).Info(
