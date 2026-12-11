@@ -152,7 +152,13 @@ func TestAIMDMultiplicativeDecrease(t *testing.T) {
 		c, _ := newTestController(defaultCfg(), 100)
 
 		c.RecordRateLimit("429") // 100 → 50
+		for i := 0; i < 49; i++ {
+			c.RecordSuccess()
+		}
 		c.RecordRateLimit("5xx") // 50 → 25
+		for i := 0; i < 24; i++ {
+			c.RecordSuccess()
+		}
 		c.RecordRateLimit("429") // 25 → 12
 		if got := c.Limit(); got != 12 {
 			t.Fatalf("Limit() = %d, want 12", got)
@@ -190,6 +196,96 @@ func TestAIMDMultiplicativeDecrease(t *testing.T) {
 		c.RecordSuccess() // 5th success completes window
 		if got := c.Limit(); got != 6 {
 			t.Fatalf("Limit() = %d, want 6", got)
+		}
+	})
+}
+
+func TestAIMDOneCutAWindow(t *testing.T) {
+	t.Run("rate limits inside the window cut once", func(t *testing.T) {
+		c, _ := newTestController(defaultCfg(), 100)
+
+		c.RecordRateLimit("429") // 100 → 50
+		for i := 0; i < 49; i++ {
+			c.RecordRateLimit("429")
+		}
+		if got := c.Limit(); got != 50 {
+			t.Fatalf("Limit() = %d, want 50 (49 results inside the window)", got)
+		}
+		c.RecordRateLimit("429") // the 50th result after the cut
+		if got := c.Limit(); got != 25 {
+			t.Fatalf("Limit() = %d, want 25", got)
+		}
+	})
+
+	t.Run("successes use up window places", func(t *testing.T) {
+		c, _ := newTestController(defaultCfg(), 100)
+		c.RecordRateLimit("429") // 100 → 50
+		for i := 0; i < 49; i++ {
+			c.RecordSuccess()
+		}
+		c.RecordRateLimit("429") // the 50th result
+		if got := c.Limit(); got != 25 {
+			t.Fatalf("Limit() = %d, want 25", got)
+		}
+
+		c, _ = newTestController(defaultCfg(), 100)
+		c.RecordRateLimit("429") // 100 → 50
+		for i := 0; i < 48; i++ {
+			c.RecordSuccess()
+		}
+		c.RecordRateLimit("429") // the 49th result
+		if got := c.Limit(); got != 50 {
+			t.Fatalf("Limit() = %d, want 50 (cut held)", got)
+		}
+	})
+
+	t.Run("a held cut resets the success count", func(t *testing.T) {
+		cfg := defaultCfg()
+		cfg.MinLimit = 1
+		c, _ := newTestController(cfg, 20)
+
+		c.RecordRateLimit("429") // 20 → 10
+		for i := 0; i < 5; i++ {
+			c.RecordSuccess()
+		}
+		c.RecordRateLimit("429") // held
+		if got := c.Limit(); got != 10 {
+			t.Fatalf("Limit() = %d, want 10 (cut held)", got)
+		}
+		for i := 0; i < 9; i++ {
+			c.RecordSuccess()
+		}
+		if got := c.Limit(); got != 10 {
+			t.Fatalf("Limit() = %d, want 10 (success count was reset)", got)
+		}
+		c.RecordSuccess()
+		if got := c.Limit(); got != 11 {
+			t.Fatalf("Limit() = %d, want 11", got)
+		}
+	})
+}
+
+func TestAIMDCutReturnValue(t *testing.T) {
+	t.Run("true for an applied cut, false for a held one", func(t *testing.T) {
+		c, _ := newTestController(defaultCfg(), 100)
+		if !c.RecordRateLimit("429") {
+			t.Fatal("first cut: got false, want true")
+		}
+		if c.RecordRateLimit("429") {
+			t.Fatal("cut inside the window: got true, want false")
+		}
+	})
+
+	t.Run("a cut at MinLimit is applied and opens a window", func(t *testing.T) {
+		c, _ := newTestController(defaultCfg(), 5)
+		if !c.RecordRateLimit("429") {
+			t.Fatal("cut at MinLimit: got false, want true")
+		}
+		if got := c.Limit(); got != 5 {
+			t.Fatalf("Limit() = %d, want 5", got)
+		}
+		if c.RecordRateLimit("429") {
+			t.Fatal("cut inside the window at MinLimit: got true, want false")
 		}
 	})
 }
