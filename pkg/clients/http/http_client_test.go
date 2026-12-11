@@ -74,6 +74,9 @@ func TestNewHTTPClient_Defaults(t *testing.T) {
 	if client.transport.ResponseHeaderTimeout != 5*time.Minute {
 		t.Errorf("Expected Transport.ResponseHeaderTimeout=5m (same as default Timeout), got %v", client.transport.ResponseHeaderTimeout)
 	}
+	if h2 := client.transport.HTTP2; h2 == nil || h2.SendPingTimeout != 30*time.Second || h2.PingTimeout != 15*time.Second {
+		t.Errorf("Expected Transport.HTTP2 ping health check 30s/15s, got %+v", h2)
+	}
 
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

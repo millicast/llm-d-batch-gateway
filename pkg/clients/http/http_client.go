@@ -155,6 +155,10 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 	transport.IdleConnTimeout = config.IdleConnTimeout
 	transport.ResponseHeaderTimeout = config.Timeout // Use the same timeout as the request
 
+	// On HTTP/2, ping after 30s without a frame and close the connection if the
+	// ping is not answered within 15s, so a dead connection is found within 45s.
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}
+
 	// Configure custom TLS if needed
 	tlsConfig, err := BuildTLSConfig(&config, logger)
 	if err != nil {
