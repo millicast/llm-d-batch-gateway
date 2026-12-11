@@ -22,3 +22,22 @@ starts at upstream's tag `v1.1.0` (aa4af7c). `main` stays upstream's. Each patch
   429 or 5xx cuts. Upstream cuts the limit for such a success (`capacity_retry`).
 - **Depends on:** patch 2 (the window).
 - **Files:** `internal/util/semaphore/aimd.go` (`RecordRetriedSuccess`), `internal/processor/pipeline/dispatcher_aimd.go`.
+
+## Patch 15: hold or cut the limit by the share of tries refused with 429 (controller 5)
+
+- **Rule:** with `hook_controller` on, each second the processor takes, per endpoint, the share of tries (first tries
+  and retries) in the last `hook_span` that got a 429: every 429, a line's final one and queue time-outs included; 5xx
+  are not counted. At `hook_hold_share` or more the success count resets, so the limit holds. At `hook_cut_share` or
+  more the limit is cut by `backoff_factor`, at most once every `hook_cut_every`, and holds in between. That cut is
+  paced by time only: patch 2's window does not hold it, and it opens a new window, which then holds a final-429 cut.
+  Below the hold share the limit climbs as configured. A final 429 or 5xx still cuts once a window (patch 2).
+- **Patch 14 with the controller on:** a success after a capacity retry carries no signal: no cut, no count toward a
+  rise and no reset; it only uses up a window place. With the controller off, patch 14's rule stands.
+- **Metrics:** the AIMD decrease counter gets the signal `hook_share`; a cut at `min` counts, as in patch 2.
+- **Configuration:** under `concurrency.aimd`: `hook_controller` (default false), `hook_hold_share` (0.05),
+  `hook_cut_share` (0.20), `hook_span` (5s, whole seconds) and `hook_cut_every` (5s), checked only when the controller
+  is on. The tick is fixed at 1 s. The chart renders all five.
+- **Depends on:** patches 2 and 14.
+- **Files:** `internal/util/semaphore/aimd.go` (`ApplyHookShare`), `internal/util/semaphore/hookshare.go`,
+  `internal/processor/worker/worker.go` (the ticker), `pkg/clients/http/http_client.go` (`TryCounts`),
+  `pkg/clients/inference/inference_client_impl.go`, `internal/processor/config/config.go`, the chart.
