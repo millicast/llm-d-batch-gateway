@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1153,5 +1154,74 @@ func TestPlanFileSource_Produce_RecoveryWindowEarlyExit(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("Produce: %v", err)
+	}
+}
+
+func TestReadEntry_TurnID(t *testing.T) {
+	tests := []struct {
+		name        string
+		customID    string
+		passThrough map[string]string
+		wantCustom  bool
+	}{
+		{name: "custom_id is sent", customID: "line-7", wantCustom: true},
+		{name: "a pass-through header is replaced, not duplicated", customID: "line-7", passThrough: map[string]string{"X-Turn-Id": "other"}, wantCustom: true},
+		{name: "128 characters are kept", customID: strings.Repeat("a", 128), wantCustom: true},
+		{name: "129 characters fall back to the request ID", customID: strings.Repeat("a", 129)},
+		{name: "a newline falls back to the request ID", customID: "line\n7"},
+		{name: "a non-ASCII character falls back to the request ID", customID: "lin\u00e9-7"},
+		{name: "a leading space falls back to the request ID", customID: " line-7"},
+		{name: "a trailing space falls back to the request ID", customID: "line-7 "},
+		{name: "an empty custom_id falls back to the request ID", customID: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(batch_types.Request{
+				CustomID: tt.customID, Method: "POST", URL: "/v1/chat/completions",
+				Body: map[string]any{"model": "m1"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = append(data, '\n')
+			path := filepath.Join(t.TempDir(), "input.jsonl")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			source := NewPlanFileSource(PlanFileSourceConfig{
+				InputFile:          f,
+				Cfg:                config.NewConfig(),
+				PassThroughHeaders: tt.passThrough,
+				BatchID:            "batch_1",
+				Logger:             logr.Discard(),
+			})
+			item, err := source.readEntry(planEntry{Offset: 0, Length: uint32(len(data))}, "m1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := item.RequestID
+			if tt.wantCustom {
+				want = tt.customID
+			}
+			count := 0
+			for k, v := range item.Headers {
+				if strings.EqualFold(k, "x-turn-id") {
+					count++
+					if k != "x-turn-id" || v != want {
+						t.Errorf("header %q = %q, want x-turn-id = %q", k, v, want)
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("found %d x-turn-id headers, want 1 (headers: %v)", count, item.Headers)
+			}
+		})
 	}
 }

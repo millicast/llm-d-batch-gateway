@@ -347,6 +347,12 @@ func (s *PlanFileSource) readEntry(entry planEntry, modelID string) (*pipeline.R
 
 	headers := maps.Clone(s.passThroughHeaders)
 	headers = s.mergeHeaders(headers, lookupID)
+	for k := range headers {
+		if strings.EqualFold(k, turnIDHeader) {
+			delete(headers, k)
+		}
+	}
+	headers[turnIDHeader] = turnID(req.CustomID, requestID)
 	body, provider := s.dispatchBody(modelID, req.URL, req.Body)
 
 	return &pipeline.RequestItem{
@@ -358,6 +364,28 @@ func (s *PlanFileSource) readEntry(entry planEntry, modelID string) (*pipeline.R
 		Headers:   headers,
 		Metadata:  s.requestMetadata(provider),
 	}, nil
+}
+
+// turnIDHeader carries the line's custom_id to the inference gateway.
+const turnIDHeader = "x-turn-id"
+
+// maxTurnIDLen is the router API's limit on the x-turn-id value.
+const maxTurnIDLen = 128
+
+// turnID returns the custom_id when it is a valid header value for x-turn-id
+// (1 to 128 bytes of printable ASCII with no leading or trailing space), and
+// the request ID otherwise.
+func turnID(customID, requestID string) string {
+	if len(customID) == 0 || len(customID) > maxTurnIDLen ||
+		customID[0] == ' ' || customID[len(customID)-1] == ' ' {
+		return requestID
+	}
+	for i := 0; i < len(customID); i++ {
+		if c := customID[i]; c < 0x20 || c > 0x7e {
+			return requestID
+		}
+	}
+	return customID
 }
 
 func (s *PlanFileSource) mergeHeaders(headers map[string]string, modelID string) map[string]string {
