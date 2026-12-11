@@ -123,14 +123,17 @@ func recordAIMDSignal(ep *EndpointAIMD, result ResultItem) {
 
 	switch {
 	case sc == http.StatusTooManyRequests:
-		ep.AIMD.RecordRateLimit(metrics.AIMDSignal429)
-		metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignal429)
+		if ep.AIMD.RecordRateLimit(metrics.AIMDSignal429) {
+			metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignal429)
+		}
 	case sc >= http.StatusInternalServerError:
-		ep.AIMD.RecordRateLimit(metrics.AIMDSignal5xx)
-		metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignal5xx)
+		if ep.AIMD.RecordRateLimit(metrics.AIMDSignal5xx) {
+			metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignal5xx)
+		}
 	case result.HadCapacityRetry:
-		ep.AIMD.RecordRateLimit(metrics.AIMDSignalCapacityRetry)
-		metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignalCapacityRetry)
+		if ep.AIMD.RecordRateLimit(metrics.AIMDSignalCapacityRetry) {
+			metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignalCapacityRetry)
+		}
 	default:
 		oldLimit := ep.AIMD.Limit()
 		ep.AIMD.RecordSuccess()

@@ -110,6 +110,29 @@ func TestAIMDSignaling(t *testing.T) {
 		}
 	})
 
+	t.Run("429s inside a window cut once", func(t *testing.T) {
+		client := &statusCodeClient{statusCode: 429, category: httpclient.ErrCategoryRateLimit}
+		resolver := inference.NewSingleClientResolver(client)
+		defer func() { _ = resolver.Close() }()
+
+		sem, aimd := makeEndpointAIMD(t, maxLimit)
+		globalLimit := 100
+
+		direct := NewDirectDispatcher(resolver, logr.Discard())
+		dispatcher, err := NewAIMDDispatcher(direct,
+			map[string]*EndpointAIMD{"m1": {Sem: sem, AIMD: aimd, Label: "test"}},
+			globalLimit, logr.Discard())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runPipeline(t, makeItems(3, "m1"), dispatcher)
+
+		if got := aimd.Limit(); got != maxLimit/2 {
+			t.Errorf("Limit() = %d, want %d (three 429s inside one window cut once)", got, maxLimit/2)
+		}
+	})
+
 	t.Run("5xx records rate limit", func(t *testing.T) {
 		client := &statusCodeClient{statusCode: 502, category: httpclient.ErrCategoryServer}
 		resolver := inference.NewSingleClientResolver(client)
