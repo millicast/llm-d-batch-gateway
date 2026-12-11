@@ -355,9 +355,75 @@ type ProcessorConfig struct {
 	Resumable ResumableConfig `yaml:"resumable"`
 }
 
+// AIMDOverrides holds the AIMD keys a model_gateways entry may override. A nil
+// field keeps the value under concurrency.aimd.
+type AIMDOverrides struct {
+	Enabled          *bool          `yaml:"enabled,omitempty"`
+	Min              *int           `yaml:"min,omitempty"`
+	BackoffFactor    *float64       `yaml:"backoff_factor,omitempty"`
+	AdditiveIncrease *int           `yaml:"additive_increase,omitempty"`
+	HookController   *bool          `yaml:"hook_controller,omitempty"`
+	HookHoldShare    *float64       `yaml:"hook_hold_share,omitempty"`
+	HookCutShare     *float64       `yaml:"hook_cut_share,omitempty"`
+	HookSpan         *time.Duration `yaml:"hook_span,omitempty"`
+	HookCutEvery     *time.Duration `yaml:"hook_cut_every,omitempty"`
+}
+
+// OwnsLimiter reports whether the entry sets its own per_endpoint or any aimd
+// key, and so gets its own concurrency limiter.
+func (gw ModelGatewayConfig) OwnsLimiter() bool {
+	return gw.PerEndpoint != nil || (gw.AIMD != nil && *gw.AIMD != AIMDOverrides{})
+}
+
+// LimitsFor returns the per-endpoint concurrency and AIMD settings of the
+// model_gateways entry with the given key: the values under concurrency, with
+// the entry's own keys over them. An empty or unknown key gives the values
+// under concurrency.
+func (c *ProcessorConfig) LimitsFor(key string) (int, AIMDConfig) {
+	perEndpoint, aimd := c.Concurrency.PerEndpoint, c.Concurrency.AIMD
+	gw, ok := c.ModelGateways[key]
+	if !ok {
+		return perEndpoint, aimd
+	}
+	if gw.PerEndpoint != nil {
+		perEndpoint = *gw.PerEndpoint
+	}
+	if o := gw.AIMD; o != nil {
+		if o.Enabled != nil {
+			aimd.Enabled = *o.Enabled
+		}
+		if o.Min != nil {
+			aimd.Min = *o.Min
+		}
+		if o.BackoffFactor != nil {
+			aimd.BackoffFactor = *o.BackoffFactor
+		}
+		if o.AdditiveIncrease != nil {
+			aimd.AdditiveIncrease = *o.AdditiveIncrease
+		}
+		if o.HookController != nil {
+			aimd.HookController = *o.HookController
+		}
+		if o.HookHoldShare != nil {
+			aimd.HookHoldShare = *o.HookHoldShare
+		}
+		if o.HookCutShare != nil {
+			aimd.HookCutShare = *o.HookCutShare
+		}
+		if o.HookSpan != nil {
+			aimd.HookSpan = *o.HookSpan
+		}
+		if o.HookCutEvery != nil {
+			aimd.HookCutEvery = *o.HookCutEvery
+		}
+	}
+	return perEndpoint, aimd
+}
+
 // ModelGatewayConfig describes the full gateway and HTTP/TLS settings for one
 // model or the global inference gateway. Each per-model entry must be fully
-// specified — there is no inheritance between entries.
+// specified — there is no inheritance between entries — except that per_endpoint
+// and the keys of aimd fall back to the values under concurrency.
 //
 // HTTP fields use pointers so that nil (unset) is distinguishable from explicit
 // zero values (e.g. MaxRetries=0 means "no retries", RequestTimeout=0 means
@@ -389,6 +455,14 @@ type ModelGatewayConfig struct {
 	TLSCACertFile         string `yaml:"tls_ca_cert_file,omitempty"`
 	TLSClientCertFile     string `yaml:"tls_client_cert_file,omitempty"`
 	TLSClientKeyFile      string `yaml:"tls_client_key_file,omitempty"`
+
+	// PerEndpoint, when set, gives the entry its own limiter with this initial
+	// and maximum concurrency instead of concurrency.per_endpoint.
+	PerEndpoint *int `yaml:"per_endpoint,omitempty"`
+
+	// AIMD, when it sets any key, gives the entry its own limiter. Each key set
+	// here replaces the one under concurrency.aimd; each unset key keeps it.
+	AIMD *AIMDOverrides `yaml:"aimd,omitempty"`
 
 	// Deprecated: use AsyncDispatchConfig.Models instead.
 	// InferencePoolName was used to identify the async dispatch pool for this model.
@@ -694,10 +768,20 @@ func (c *ProcessorConfig) validateSyncDispatchConfig() error {
 		if err := validateGatewayConfig("global_inference_gateway", *c.GlobalInferenceGateway); err != nil {
 			return err
 		}
+		if c.GlobalInferenceGateway.OwnsLimiter() {
+			return fmt.Errorf("global_inference_gateway: per_endpoint and aimd are for model_gateways entries; set concurrency.per_endpoint and concurrency.aimd")
+		}
 	}
 	for model, gw := range c.ModelGateways {
 		if err := validateGatewayConfig(fmt.Sprintf("model_gateways[%s]", model), gw); err != nil {
 			return err
+		}
+		if gw.OwnsLimiter() {
+			cc := c.Concurrency
+			cc.PerEndpoint, cc.AIMD = c.LimitsFor(model)
+			if err := cc.validate(); err != nil {
+				return fmt.Errorf("model_gateways[%s] (its per_endpoint and aimd over concurrency's): %w", model, err)
+			}
 		}
 	}
 	return nil
@@ -946,7 +1030,11 @@ func ResolveModelGateways(cfg *ProcessorConfig) (*ResolvedGateways, error) {
 			if err != nil {
 				return nil, err
 			}
-			resolved[model] = toGatewayClientConfig(gw, apiKey)
+			gc := toGatewayClientConfig(gw, apiKey)
+			if gw.OwnsLimiter() {
+				gc.Limiter = model
+			}
+			resolved[model] = gc
 		}
 		result.PerModel = resolved
 	}

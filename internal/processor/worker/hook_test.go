@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 
 	"github.com/llm-d/llm-d-batch-gateway/internal/processor/config"
+	"github.com/llm-d/llm-d-batch-gateway/internal/util/ptr"
 	"github.com/llm-d/llm-d-batch-gateway/pkg/clients/inference"
 )
 
@@ -121,4 +122,87 @@ func TestInitConcurrencyControls_HookController(t *testing.T) {
 			t.Fatal("runHookTicker did not return after cancel")
 		}
 	})
+}
+
+func TestInitConcurrencyControls_PerModelLimits(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.DispatchMode = config.DispatchModeSync
+	cfg.Concurrency.Global = 1000
+	cfg.Concurrency.PerEndpoint = 100
+	cfg.Concurrency.AIMD.Min = 5
+	cfg.Concurrency.AIMD.BackoffFactor = 0.5
+	gateway := func(gw config.ModelGatewayConfig) config.ModelGatewayConfig {
+		gw.URL = "http://llm-d:8000"
+		gw.RequestTimeout = ptr.To(time.Minute)
+		gw.MaxRetries = ptr.To(0)
+		gw.InitialBackoff = ptr.To(time.Second)
+		gw.MaxBackoff = ptr.To(time.Second)
+		return gw
+	}
+	cfg.ModelGateways = map[string]config.ModelGatewayConfig{
+		"qwen": gateway(config.ModelGatewayConfig{
+			PerEndpoint: ptr.To(135),
+			AIMD:        &config.AIMDOverrides{HookController: ptr.To(true)},
+		}),
+		"ming": gateway(config.ModelGatewayConfig{
+			PerEndpoint: ptr.To(6),
+			AIMD:        &config.AIMDOverrides{Min: ptr.To(1)},
+		}),
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	resolved, err := config.ResolveModelGateways(cfg)
+	if err != nil {
+		t.Fatalf("ResolveModelGateways: %v", err)
+	}
+	resolver, err := inference.NewPerModelResolver(resolved.PerModel, testLogger(t))
+	if err != nil {
+		t.Fatalf("NewPerModelResolver: %v", err)
+	}
+	defer func() { _ = resolver.Close() }()
+
+	p := &Processor{cfg: cfg, inference: resolver}
+	if err := p.initConcurrencyControls(testLogger(t), func() {}); err != nil {
+		t.Fatalf("initConcurrencyControls: %v", err)
+	}
+	if got := len(p.endpointLimits); got != 2 {
+		t.Fatalf("len(endpointLimits) = %d, want 2", got)
+	}
+
+	tests := []struct {
+		model     string
+		wantLabel string
+		wantLimit int
+		wantHook  bool
+	}{
+		{model: "qwen", wantLabel: "http://llm-d:8000#qwen", wantLimit: 135, wantHook: true},
+		{model: "ming", wantLabel: "http://llm-d:8000#ming", wantLimit: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			ep := p.endpointLimits[resolver.ClientFor(tt.model)]
+			if ep == nil {
+				t.Fatal("no endpoint limit for the model's client")
+			}
+			if ep.label != tt.wantLabel {
+				t.Fatalf("label = %q, want %q", ep.label, tt.wantLabel)
+			}
+			if got := ep.sem.Limit(); got != tt.wantLimit {
+				t.Fatalf("semaphore limit = %d, want %d", got, tt.wantLimit)
+			}
+			if got := ep.aimd.Limit(); got != tt.wantLimit {
+				t.Fatalf("aimd limit = %d, want %d", got, tt.wantLimit)
+			}
+			if got := ep.hook != nil; got != tt.wantHook {
+				t.Fatalf("has hook = %v, want %v", got, tt.wantHook)
+			}
+		})
+	}
+
+	ming := p.endpointLimits[resolver.ClientFor("ming")]
+	ming.aimd.RecordRateLimit("429")
+	if got := ming.aimd.Limit(); got != 3 {
+		t.Fatalf("ming limit after a cut = %d, want 3 (its own min 1, not the global 5)", got)
+	}
 }

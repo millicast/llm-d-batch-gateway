@@ -516,6 +516,13 @@ processor:
     #     tlsCaCertFile: ""
     #     tlsClientCertFile: ""
     #     tlsClientKeyFile: ""
+    #     # Optional: the entry gets its own limiter; unset keys take concurrency's.
+    #     perEndpoint: 135
+    #     aimd:
+    #       min: 5
+    #       backoffFactor: 0.75
+    #       additiveIncrease: 15
+    #       hookController: true
     #   "mistral":
     #     url: "http://epp-b:8081"
     #     inferenceObjective: "batch-sheddable-b"   # references EPP pool B

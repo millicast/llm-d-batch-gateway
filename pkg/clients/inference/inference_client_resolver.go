@@ -33,6 +33,11 @@ type GatewayClientConfig struct {
 	URL    string
 	APIKey string
 
+	// Limiter, when non-empty, gives the entry its own client and so its own
+	// concurrency limiter: clients are never shared across different Limiter
+	// values. It holds the entry's model_gateways key.
+	Limiter string
+
 	Timeout        time.Duration
 	MaxRetries     int
 	InitialBackoff time.Duration
@@ -79,7 +84,9 @@ type GatewayResolver struct {
 	globalClient InferenceClient
 	modelClients map[string]InferenceClient
 	clientURLs   map[InferenceClient]string
-	closers      []io.Closer
+	// clientLimiters holds the Limiter of each client that has one.
+	clientLimiters map[InferenceClient]string
+	closers        []io.Closer
 }
 
 // NewGlobalResolver creates a GatewayResolver where all models resolve to a
@@ -103,6 +110,7 @@ func NewPerModelResolver(configs map[string]GatewayClientConfig, logger logr.Log
 	pool := make(map[GatewayClientConfig]InferenceClient)
 	modelClients := make(map[string]InferenceClient, len(configs))
 	urls := make(map[InferenceClient]string)
+	limiters := make(map[InferenceClient]string)
 
 	for model, gw := range configs {
 		if client, ok := pool[gw]; ok {
@@ -114,11 +122,16 @@ func NewPerModelResolver(configs map[string]GatewayClientConfig, logger logr.Log
 			return nil, fmt.Errorf("failed to create inference client for model %q (url %s): %w", model, gw.URL, err)
 		}
 		pool[gw] = client
-		urls[client] = gw.URL
+		label := gw.URL
+		if gw.Limiter != "" {
+			label += "#" + gw.Limiter
+			limiters[client] = gw.Limiter
+		}
+		urls[client] = label
 		modelClients[model] = client
 	}
 
-	return &GatewayResolver{modelClients: modelClients, clientURLs: urls}, nil
+	return &GatewayResolver{modelClients: modelClients, clientURLs: urls, clientLimiters: limiters}, nil
 }
 
 // IsGlobal returns true if the resolver routes all models to a single global
@@ -164,8 +177,15 @@ func (r *GatewayResolver) Clients() []InferenceClient {
 	return clients
 }
 
-// ClientLabel returns a human-readable identifier (the gateway URL) for the
-// given client. Returns "unknown" if the client was not created by this resolver.
+// ClientLimiter returns the Limiter of the given client: the model_gateways key
+// of an entry that owns its limiter, or "" for every other client.
+func (r *GatewayResolver) ClientLimiter(c InferenceClient) string {
+	return r.clientLimiters[c]
+}
+
+// ClientLabel returns a human-readable identifier for the given client: the
+// gateway URL, followed by "#" and the Limiter when the client has one.
+// Returns "unknown" if the client was not created by this resolver.
 func (r *GatewayResolver) ClientLabel(c InferenceClient) string {
 	if url, ok := r.clientURLs[c]; ok {
 		return url
