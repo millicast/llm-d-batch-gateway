@@ -290,6 +290,60 @@ func TestAIMDCutReturnValue(t *testing.T) {
 	})
 }
 
+func TestAIMDRetriedSuccess(t *testing.T) {
+	cfg := AIMDConfig{MinLimit: 1, MaxLimit: 100, BackoffFactor: 0.5, AdditiveIncrease: 1}
+
+	t.Run("resets the success count", func(t *testing.T) {
+		c, _ := newTestController(cfg, 10)
+		for i := 0; i < 9; i++ {
+			c.RecordSuccess()
+		}
+		c.RecordRetriedSuccess()
+		for i := 0; i < 9; i++ {
+			c.RecordSuccess()
+		}
+		if got := c.Limit(); got != 10 {
+			t.Fatalf("Limit() = %d, want 10 (count was reset)", got)
+		}
+		c.RecordSuccess()
+		if got := c.Limit(); got != 11 {
+			t.Fatalf("Limit() = %d, want 11", got)
+		}
+	})
+
+	t.Run("neither cuts nor counts", func(t *testing.T) {
+		c, _ := newTestController(cfg, 10)
+		for i := 0; i < 10; i++ {
+			c.RecordRetriedSuccess()
+		}
+		if got := c.Limit(); got != 10 {
+			t.Fatalf("Limit() = %d, want 10", got)
+		}
+	})
+
+	t.Run("uses a window place", func(t *testing.T) {
+		c, _ := newTestController(cfg, 20)
+		c.RecordRateLimit("429") // 20 → 10
+		for i := 0; i < 9; i++ {
+			c.RecordRetriedSuccess()
+		}
+		c.RecordRateLimit("429") // the 10th result
+		if got := c.Limit(); got != 5 {
+			t.Fatalf("Limit() = %d, want 5", got)
+		}
+
+		c, _ = newTestController(cfg, 20)
+		c.RecordRateLimit("429") // 20 → 10
+		for i := 0; i < 8; i++ {
+			c.RecordRetriedSuccess()
+		}
+		c.RecordRateLimit("429") // the 9th result
+		if got := c.Limit(); got != 10 {
+			t.Fatalf("Limit() = %d, want 10 (cut held)", got)
+		}
+	})
+}
+
 func TestAIMDBackoffFactor(t *testing.T) {
 	tests := []struct {
 		name   string
