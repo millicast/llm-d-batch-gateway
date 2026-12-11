@@ -179,18 +179,19 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 			SetRetryAfter(newRetryAfterFunc(config.InitialBackoff, config.MaxBackoff)) // Status-code-aware backoff
 
 		// Retry condition: retry on server errors, rate limits, and network errors.
-		// Exception: 429/503 with x-llm-d-request-dropped-reason: rejected-ttl-expired
-		// is not retried because the SLO already expired on the server side.
+		// A 429 is retried whatever its x-llm-d-request-dropped-reason, so a
+		// flow-control queue time-out (429, rejected-ttl-expired) is retried like
+		// any capacity 429. A 503 with rejected-ttl-expired is not retried.
 		client.AddRetryCondition(func(r *resty.Response, err error) bool {
 			if err != nil {
 				return true // Retry on network errors
 			}
 
 			statusCode := r.StatusCode()
-			if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+			if statusCode == http.StatusServiceUnavailable {
 				return r.Header().Get(HeaderDroppedReason) != DroppedReasonTTLExpired
 			}
-			return statusCode >= http.StatusInternalServerError
+			return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
 		})
 
 		// Add retry hook for logging and capacity-retry tracking

@@ -110,6 +110,29 @@ func TestAIMDSignaling(t *testing.T) {
 		}
 	})
 
+	t.Run("429 queue time-out (rejected-ttl-expired) records rate limit", func(t *testing.T) {
+		client := &statusCodeClient{statusCode: 429, category: httpclient.ErrCategoryRateLimit, droppedReason: httpclient.DroppedReasonTTLExpired}
+		resolver := inference.NewSingleClientResolver(client)
+		defer func() { _ = resolver.Close() }()
+
+		sem, aimd := makeEndpointAIMD(t, maxLimit)
+		globalLimit := 100
+
+		direct := NewDirectDispatcher(resolver, logr.Discard())
+		dispatcher, err := NewAIMDDispatcher(direct,
+			map[string]*EndpointAIMD{"m1": {Sem: sem, AIMD: aimd, Label: "test"}},
+			globalLimit, logr.Discard())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runPipeline(t, makeItems(1, "m1"), dispatcher)
+
+		if got := aimd.Limit(); got >= maxLimit {
+			t.Errorf("Limit() = %d, want < %d (should decrease on 429)", got, maxLimit)
+		}
+	})
+
 	t.Run("5xx records rate limit", func(t *testing.T) {
 		client := &statusCodeClient{statusCode: 502, category: httpclient.ErrCategoryServer}
 		resolver := inference.NewSingleClientResolver(client)
@@ -847,16 +870,18 @@ func TestRetryExhaustion(t *testing.T) {
 // Test helpers
 
 type statusCodeClient struct {
-	statusCode int
-	category   httpclient.ErrorCategory
+	statusCode    int
+	category      httpclient.ErrorCategory
+	droppedReason string
 }
 
 func (c *statusCodeClient) Generate(_ context.Context, req *inference.GenerateRequest) (*inference.GenerateResponse, *inference.ClientError) {
 	return nil, &inference.ClientError{
-		Category:     c.category,
-		Message:      "error",
-		StatusCode:   c.statusCode,
-		ResponseBody: []byte(`{"error":{"message":"error"}}`),
+		Category:      c.category,
+		Message:       "error",
+		StatusCode:    c.statusCode,
+		ResponseBody:  []byte(`{"error":{"message":"error"}}`),
+		DroppedReason: c.droppedReason,
 	}
 }
 

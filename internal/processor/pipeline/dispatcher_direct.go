@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -110,7 +111,8 @@ func handleClientError(result *ResultItem, clientErr *inference.ClientError, log
 		return
 	}
 
-	if clientErr.DroppedReason == httpclient.DroppedReasonTTLExpired {
+	// A 429 queue time-out is recorded like any 429 (falls through to the response below).
+	if clientErr.DroppedReason == httpclient.DroppedReasonTTLExpired && clientErr.StatusCode != http.StatusTooManyRequests {
 		result.Error = &OutputError{
 			Code:    string(batch_types.ErrCodeBatchExpired),
 			Message: batch_types.ErrCodeBatchExpired.Message(),
