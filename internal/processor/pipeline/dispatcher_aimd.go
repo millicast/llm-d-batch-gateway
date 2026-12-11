@@ -131,9 +131,7 @@ func recordAIMDSignal(ep *EndpointAIMD, result ResultItem) {
 			metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignal5xx)
 		}
 	case result.HadCapacityRetry:
-		if ep.AIMD.RecordRateLimit(metrics.AIMDSignalCapacityRetry) {
-			metrics.RecordAIMDDecrease(ep.Label, metrics.AIMDSignalCapacityRetry)
-		}
+		ep.AIMD.RecordRetriedSuccess()
 	default:
 		oldLimit := ep.AIMD.Limit()
 		ep.AIMD.RecordSuccess()

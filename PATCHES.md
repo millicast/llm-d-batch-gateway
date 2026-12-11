@@ -14,3 +14,11 @@ starts at upstream's tag `v1.1.0` (aa4af7c). `main` stays upstream's. Each patch
 - **Configuration:** none. The decided `backoff_factor` 0.75 is configuration; the shipped float floor is exact for it.
 - **Files:** `internal/util/semaphore/aimd.go` (`RecordRateLimit` reports whether it cut),
   `internal/processor/pipeline/dispatcher_aimd.go`.
+
+## Patch 14: a success after a capacity retry neither cuts nor counts (rule A)
+
+- **Rule:** a line that succeeds after a capacity retry (a retried 429 or 5xx) gives AIMD no cut and does not count
+  toward a rise; it resets the success count and uses up a place in patch 2's window, like every result. Only a final
+  429 or 5xx cuts. Upstream cuts the limit for such a success (`capacity_retry`).
+- **Depends on:** patch 2 (the window).
+- **Files:** `internal/util/semaphore/aimd.go` (`RecordRetriedSuccess`), `internal/processor/pipeline/dispatcher_aimd.go`.

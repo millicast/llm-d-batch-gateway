@@ -156,7 +156,7 @@ func TestAIMDSignaling(t *testing.T) {
 		}
 	})
 
-	t.Run("200 with capacity retry records rate limit", func(t *testing.T) {
+	t.Run("200 with capacity retry neither cuts nor counts (rule A)", func(t *testing.T) {
 		client := &capacityRetryClient{}
 		resolver := inference.NewSingleClientResolver(client)
 		defer func() { _ = resolver.Close() }()
@@ -174,8 +174,8 @@ func TestAIMDSignaling(t *testing.T) {
 
 		runPipeline(t, makeItems(1, "m1"), dispatcher)
 
-		if got := aimd.Limit(); got >= maxLimit {
-			t.Errorf("Limit() = %d, want < %d (should decrease on capacity retry)", got, maxLimit)
+		if got := aimd.Limit(); got != maxLimit {
+			t.Errorf("Limit() = %d, want %d (a success after a capacity retry must not cut)", got, maxLimit)
 		}
 	})
 

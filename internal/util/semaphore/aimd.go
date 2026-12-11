@@ -149,6 +149,17 @@ func (c *AIMDController) computeBackoffLimit(reason string) (int, bool) {
 	return 0, true
 }
 
+// RecordRetriedSuccess records a success that needed a capacity retry: it uses
+// up a window place, cuts nothing, does not count toward an increase and
+// resets the success count.
+func (c *AIMDController) RecordRetriedSuccess() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.sinceCut++
+	c.successCount = 0
+}
+
 // Limit returns the current concurrency limit.
 func (c *AIMDController) Limit() int {
 	c.mu.Lock()
