@@ -147,12 +147,12 @@ func TestBuildResult(t *testing.T) {
 		}
 	})
 
-	t.Run("DroppedReason TTL expired", func(t *testing.T) {
+	t.Run("DroppedReason TTL expired on 503 is batch_expired", func(t *testing.T) {
 		clientErr := &inference.ClientError{
-			Category:      httpclient.ErrCategoryRateLimit,
-			Message:       "HTTP 429: Rate limit exceeded",
-			StatusCode:    429,
-			ResponseBody:  []byte(`{"error":{"message":"Rate limit exceeded"}}`),
+			Category:      httpclient.ErrCategoryServer,
+			Message:       "HTTP 503: Service unavailable",
+			StatusCode:    503,
+			ResponseBody:  []byte(`{"error":{"message":"Service unavailable"}}`),
 			DroppedReason: httpclient.DroppedReasonTTLExpired,
 		}
 		result := buildResult(msg, nil, clientErr, logr.Discard())
@@ -167,6 +167,26 @@ func TestBuildResult(t *testing.T) {
 		}
 		if result.Response != nil {
 			t.Fatalf("expected nil response for TTL-expired, got %+v", result.Response)
+		}
+	})
+
+	t.Run("DroppedReason TTL expired on 429 is a 429 response", func(t *testing.T) {
+		clientErr := &inference.ClientError{
+			Category:      httpclient.ErrCategoryRateLimit,
+			Message:       "HTTP 429: Rate limit exceeded",
+			StatusCode:    429,
+			ResponseBody:  []byte(`{"error":{"message":"Rate limit exceeded"}}`),
+			DroppedReason: httpclient.DroppedReasonTTLExpired,
+		}
+		result := buildResult(msg, nil, clientErr, logr.Discard())
+		if result.Error != nil {
+			t.Fatalf("expected no error for 429 queue time-out, got %+v", result.Error)
+		}
+		if result.Response == nil {
+			t.Fatal("expected a response for 429 queue time-out")
+		}
+		if result.Response.StatusCode != 429 {
+			t.Fatalf("response status = %d, want 429", result.Response.StatusCode)
 		}
 	})
 
