@@ -33,6 +33,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -688,6 +689,56 @@ func TestRetryAfter_GrowingWaits(t *testing.T) {
 				}
 			}
 			centre *= 3
+		}
+	})
+
+	// The waits are only bounded below: a gap between two tries at the server
+	// is the wait plus the time to fail and resend. The third wait's floor
+	// (2x base) is above the first wait's ceiling (1.5x base), so a wait that
+	// did not grow with the attempt fails.
+	t.Run("a closed connection's waits grow with the attempt", func(t *testing.T) {
+		const base = 100 * time.Millisecond
+		var (
+			mu sync.Mutex
+			at []time.Time
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			at = append(at, time.Now())
+			mu.Unlock()
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("response writer is not a Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+		}))
+		defer server.Close()
+
+		c, err := NewHTTPClient(Config{BaseURL: server.URL, MaxRetries: 3, InitialBackoff: base}, testLogger(t))
+		if err != nil {
+			t.Fatalf("NewHTTPClient failed: %v", err)
+		}
+		if _, _, err := c.Post(context.Background(), "/test", nil, nil, ""); err == nil {
+			t.Fatal("Post succeeded, want the closed connection's error")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(at) != 4 {
+			t.Fatalf("tries = %d, want 4", len(at))
+		}
+		for n := 1; n < len(at); n++ {
+			gap, floor := at[n].Sub(at[n-1]), (base<<(n-1))/2
+			t.Logf("wait before retry %d: %v (drawn in [%v, %v])", n, gap, floor, floor*3)
+			if gap < floor {
+				t.Errorf("wait before retry %d = %v, want at least %v", n, gap, floor)
+			}
 		}
 	})
 }
