@@ -103,7 +103,12 @@ data:
       request_timeout: {{ .requestTimeout | quote }}
       max_retries: {{ .maxRetries }}
       initial_backoff: {{ .initialBackoff | quote }}
+      {{- if .backoffGrowth }}
+      backoff_growth: {{ .backoffGrowth }}
+      {{- end }}
+      {{- if .maxBackoff }}
       max_backoff: {{ .maxBackoff | quote }}
+      {{- end }}
       tls_insecure_skip_verify: {{ .tlsInsecureSkipVerify | default false }}
       {{- if .apiKeyName }}
       api_key_name: {{ .apiKeyName | quote }}
@@ -131,7 +136,12 @@ data:
         request_timeout: {{ $cfg.requestTimeout | quote }}
         max_retries: {{ $cfg.maxRetries }}
         initial_backoff: {{ $cfg.initialBackoff | quote }}
+        {{- if $cfg.backoffGrowth }}
+        backoff_growth: {{ $cfg.backoffGrowth }}
+        {{- end }}
+        {{- if $cfg.maxBackoff }}
         max_backoff: {{ $cfg.maxBackoff | quote }}
+        {{- end }}
         tls_insecure_skip_verify: {{ $cfg.tlsInsecureSkipVerify | default false }}
         {{- end }}
         {{- if $cfg.inferenceObjective }}

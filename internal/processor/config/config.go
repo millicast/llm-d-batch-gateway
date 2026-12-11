@@ -20,6 +20,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -362,7 +363,10 @@ type ModelGatewayConfig struct {
 	RequestTimeout *time.Duration `yaml:"request_timeout"`
 	MaxRetries     *int           `yaml:"max_retries"`
 	InitialBackoff *time.Duration `yaml:"initial_backoff"`
-	MaxBackoff     *time.Duration `yaml:"max_backoff"`
+	// BackoffGrowth is the growth of the retry wait per retry. Optional, unset = 2.
+	BackoffGrowth *float64 `yaml:"backoff_growth"`
+	// MaxBackoff is an optional cap on the retry wait. Unset = no cap.
+	MaxBackoff *time.Duration `yaml:"max_backoff"`
 
 	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify"`
 	TLSCACertFile         string `yaml:"tls_ca_cert_file,omitempty"`
@@ -779,14 +783,16 @@ func validateGatewayConfig(prefix string, gw ModelGatewayConfig) error {
 	if *gw.InitialBackoff < 0 {
 		return fmt.Errorf("%s.initial_backoff must be >= 0", prefix)
 	}
-	if gw.MaxBackoff == nil {
-		return fmt.Errorf("%s.max_backoff must be set", prefix)
+	if gw.MaxBackoff != nil {
+		if *gw.MaxBackoff < 0 {
+			return fmt.Errorf("%s.max_backoff must be >= 0", prefix)
+		}
+		if *gw.MaxBackoff < *gw.InitialBackoff {
+			return fmt.Errorf("%s.max_backoff must be >= initial_backoff", prefix)
+		}
 	}
-	if *gw.MaxBackoff < 0 {
-		return fmt.Errorf("%s.max_backoff must be >= 0", prefix)
-	}
-	if *gw.MaxBackoff < *gw.InitialBackoff {
-		return fmt.Errorf("%s.max_backoff must be >= initial_backoff", prefix)
+	if gw.BackoffGrowth != nil && (math.IsNaN(*gw.BackoffGrowth) || math.IsInf(*gw.BackoffGrowth, 0) || *gw.BackoffGrowth < 1) {
+		return fmt.Errorf("%s.backoff_growth must be a finite number >= 1", prefix)
 	}
 	if gw.APIKeyName != "" && gw.APIKeyFile != "" {
 		return fmt.Errorf("%s: api_key_name and api_key_file are mutually exclusive", prefix)
@@ -842,6 +848,7 @@ func toGatewayClientConfig(gw ModelGatewayConfig, apiKey string) inference.Gatew
 		Timeout:               ptr.Deref(gw.RequestTimeout),
 		MaxRetries:            ptr.Deref(gw.MaxRetries),
 		InitialBackoff:        ptr.Deref(gw.InitialBackoff),
+		BackoffGrowth:         ptr.Deref(gw.BackoffGrowth),
 		MaxBackoff:            ptr.Deref(gw.MaxBackoff),
 		TLSInsecureSkipVerify: gw.TLSInsecureSkipVerify,
 		TLSCACertFile:         gw.TLSCACertFile,

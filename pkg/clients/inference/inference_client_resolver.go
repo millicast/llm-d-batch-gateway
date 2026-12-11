@@ -36,6 +36,7 @@ type GatewayClientConfig struct {
 	Timeout        time.Duration
 	MaxRetries     int
 	InitialBackoff time.Duration
+	BackoffGrowth  float64
 	MaxBackoff     time.Duration
 
 	TLSInsecureSkipVerify bool
@@ -52,6 +53,7 @@ func (gw GatewayClientConfig) toHTTPClientConfig() *HTTPClientConfig {
 		Timeout:               gw.Timeout,
 		MaxRetries:            gw.MaxRetries,
 		InitialBackoff:        gw.InitialBackoff,
+		BackoffGrowth:         gw.BackoffGrowth,
 		MaxBackoff:            gw.MaxBackoff,
 		TLSInsecureSkipVerify: gw.TLSInsecureSkipVerify,
 		TLSCACertFile:         gw.TLSCACertFile,

@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -808,6 +809,12 @@ model_gateways:
     initial_backoff: 250ms
     max_backoff: 10s
     tls_insecure_skip_verify: true
+  "mistral":
+    url: "http://example:8001"
+    request_timeout: 30s
+    max_retries: 3
+    initial_backoff: 1s
+    backoff_growth: 3
 default_output_expiration_seconds: 86400
 send_fairness_header: true
 tenant_metadata_key: userid
@@ -885,6 +892,23 @@ db_client:
 	}
 	if !gw.TLSInsecureSkipVerify {
 		t.Fatalf("llama-3 TLSInsecureSkipVerify = false, want true")
+	}
+	if gw.BackoffGrowth != nil {
+		t.Fatalf("llama-3 BackoffGrowth = %v, want nil", gw.BackoffGrowth)
+	}
+
+	mistral, ok := c.ModelGateways["mistral"]
+	if !ok {
+		t.Fatalf("ModelGateways missing %q key after YAML load", "mistral")
+	}
+	if mistral.MaxBackoff != nil {
+		t.Fatalf("mistral MaxBackoff = %v, want nil", mistral.MaxBackoff)
+	}
+	if mistral.BackoffGrowth == nil || *mistral.BackoffGrowth != 3 {
+		t.Fatalf("mistral BackoffGrowth = %v, want 3", mistral.BackoffGrowth)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate() error: %v", err)
 	}
 
 	if c.DefaultOutputExpirationSeconds != 86400 {
@@ -1643,6 +1667,73 @@ func TestResolveModelGateways_Async(t *testing.T) {
 		}
 		if len(resolved.PerModel) == 0 {
 			t.Error("expected PerModel to be populated in sync mode")
+		}
+	})
+}
+
+func TestGatewayRetryKeys(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(gw *ModelGatewayConfig)
+		wantErr string
+	}{
+		{
+			name:   "max_backoff unset is valid",
+			mutate: func(gw *ModelGatewayConfig) { gw.MaxBackoff = nil },
+		},
+		{
+			name:    "backoff_growth below 1 is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.BackoffGrowth = ptr.To(0.5) },
+			wantErr: "backoff_growth must be a finite number >= 1",
+		},
+		{
+			name:    "backoff_growth NaN is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.BackoffGrowth = ptr.To(math.NaN()) },
+			wantErr: "backoff_growth must be a finite number >= 1",
+		},
+		{
+			name:    "backoff_growth +Inf is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.BackoffGrowth = ptr.To(math.Inf(1)) },
+			wantErr: "backoff_growth must be a finite number >= 1",
+		},
+		{
+			name:   "backoff_growth 3 is valid",
+			mutate: func(gw *ModelGatewayConfig) { gw.BackoffGrowth = ptr.To(3.0) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := validPerModelConfig()["llama-3"]
+			tt.mutate(&gw)
+			err := validateGatewayConfig("model_gateways[llama-3]", gw)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateGatewayConfig() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateGatewayConfig() error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	t.Run("an entry without max_backoff resolves to no cap", func(t *testing.T) {
+		c := NewConfig()
+		c.DispatchMode = DispatchModeSync
+		gw := validPerModelConfig()["llama-3"]
+		gw.MaxBackoff = nil
+		gw.BackoffGrowth = ptr.To(3.0)
+		c.ModelGateways = map[string]ModelGatewayConfig{"llama-3": gw}
+		resolved, err := ResolveModelGateways(c)
+		if err != nil {
+			t.Fatalf("ResolveModelGateways() error: %v", err)
+		}
+		if got := resolved.PerModel["llama-3"].MaxBackoff; got != 0 {
+			t.Fatalf("MaxBackoff = %v, want 0 (no cap)", got)
+		}
+		if got := resolved.PerModel["llama-3"].BackoffGrowth; got != 3 {
+			t.Fatalf("BackoffGrowth = %v, want 3", got)
 		}
 	})
 }
