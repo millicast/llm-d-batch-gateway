@@ -27,6 +27,13 @@ type InferenceClient interface {
 	Generate(ctx context.Context, req *GenerateRequest) (*GenerateResponse, *ClientError)
 }
 
+// TryCounter is implemented by clients that count the tries they send (first
+// tries and retries) and the 429 responses those tries get. The 429-share
+// controller reads it.
+type TryCounter interface {
+	TryCounts() (tries, refused int64)
+}
+
 // GenerateRequest represents an inference generation request
 type GenerateRequest struct {
 	RequestID string                 // unique request id set by user

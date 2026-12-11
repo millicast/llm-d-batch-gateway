@@ -28,8 +28,11 @@ import (
 	httpclient "github.com/llm-d/llm-d-batch-gateway/pkg/clients/http"
 )
 
-// Compile-time check: InferenceHTTPClient implements InferenceClient.
-var _ InferenceClient = (*InferenceHTTPClient)(nil)
+// Compile-time checks: InferenceHTTPClient implements InferenceClient and TryCounter.
+var (
+	_ InferenceClient = (*InferenceHTTPClient)(nil)
+	_ TryCounter      = (*InferenceHTTPClient)(nil)
+)
 
 // InferenceHTTPClient wraps the generic HTTP client and implements InferenceClient interface
 type InferenceHTTPClient struct {

@@ -293,9 +293,11 @@ func (p *Processor) initConcurrencyControls(logger logr.Logger, stopAccepting co
 		}
 		ep := &endpointLimit{sem: epSem, aimd: epAIMD, label: epLabel}
 		if epAIMD != nil && cc.AIMD.HookController {
-			if counter, ok := client.(interface{ TryCounts() (int64, int64) }); ok {
+			if counter, ok := client.(inference.TryCounter); ok {
 				ep.hook = semaphore.NewHookShare(int(cc.AIMD.HookSpan / time.Second))
 				ep.tryCounts = counter.TryCounts
+			} else {
+				logger.Info("WARNING: concurrency.aimd.hook_controller is on, but this endpoint's client cannot count its tries, so the 429-share controller is off for it", "endpoint", epLabel)
 			}
 		}
 		p.endpointLimits[client] = ep

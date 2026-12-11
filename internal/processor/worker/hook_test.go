@@ -18,8 +18,12 @@ package worker
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 
 	"github.com/llm-d/llm-d-batch-gateway/internal/processor/config"
 	"github.com/llm-d/llm-d-batch-gateway/pkg/clients/inference"
@@ -33,28 +37,48 @@ type tryCountingClient struct {
 func (c *tryCountingClient) TryCounts() (int64, int64) { return c.tries, c.refused }
 
 func TestInitConcurrencyControls_HookController(t *testing.T) {
-	newProcessor := func(t *testing.T, client inference.InferenceClient, hook bool) *Processor {
+	newProcessorLogged := func(t *testing.T, client inference.InferenceClient, hook bool, logger logr.Logger) *Processor {
 		t.Helper()
 		cfg := config.NewConfig()
 		cfg.Concurrency.AIMD.HookController = hook
 		cfg.Concurrency.AIMD.Min = 1
 		p := &Processor{cfg: cfg, inference: inference.NewSingleClientResolver(client)}
-		if err := p.initConcurrencyControls(testLogger(t), func() {}); err != nil {
+		if err := p.initConcurrencyControls(logger, func() {}); err != nil {
 			t.Fatalf("initConcurrencyControls: %v", err)
 		}
 		return p
 	}
+	newProcessor := func(t *testing.T, client inference.InferenceClient, hook bool) *Processor {
+		t.Helper()
+		return newProcessorLogged(t, client, hook, testLogger(t))
+	}
 
-	t.Run("a client that counts tries gets a hook, one that cannot does not", func(t *testing.T) {
-		counting := &tryCountingClient{}
-		if p := newProcessor(t, counting, true); !p.hasHooks() {
-			t.Fatal("hasHooks() = false for a counting client, want true")
+	t.Run("a client that counts tries gets a hook, one that cannot does not and is warned of", func(t *testing.T) {
+		const warning = "hook_controller is on, but this endpoint's client cannot count its tries"
+		warnings := func(t *testing.T, client inference.InferenceClient, hook bool) (*Processor, []string) {
+			t.Helper()
+			var got []string
+			logger := funcr.New(func(prefix, args string) {
+				if strings.Contains(args, warning) {
+					got = append(got, args)
+				}
+			}, funcr.Options{})
+			return newProcessorLogged(t, client, hook, logger), got
 		}
-		if p := newProcessor(t, &fakeInferenceClient{}, true); p.hasHooks() {
+
+		counting := &tryCountingClient{}
+		if p, w := warnings(t, counting, true); !p.hasHooks() || len(w) != 0 {
+			t.Fatalf("counting client: hasHooks() = %v, warnings %q; want true, none", p.hasHooks(), w)
+		}
+		p, w := warnings(t, &fakeInferenceClient{}, true)
+		if p.hasHooks() {
 			t.Fatal("hasHooks() = true for a client without TryCounts, want false")
 		}
-		if p := newProcessor(t, counting, false); p.hasHooks() {
-			t.Fatal("hasHooks() = true with the controller off, want false")
+		if len(w) != 1 || !strings.Contains(w[0], `"endpoint"="test"`) {
+			t.Fatalf("warnings = %q, want one naming endpoint \"test\"", w)
+		}
+		if p, w := warnings(t, counting, false); p.hasHooks() || len(w) != 0 {
+			t.Fatalf("controller off: hasHooks() = %v, warnings %q; want false, none", p.hasHooks(), w)
 		}
 	})
 
