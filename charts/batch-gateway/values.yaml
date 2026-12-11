@@ -418,6 +418,11 @@ processor:
         min: 5
         backoffFactor: 0.5   # Multiplicative decrease on 429/5xx
         additiveIncrease: 1  # Slots added per successful window
+        hookController: false  # Cut or hold by the share of tries that got a 429
+        hookHoldShare: 0.05    # 429 share at or above which successes stop counting
+        hookCutShare: 0.2      # 429 share at or above which the limit is cut
+        hookSpan: "5s"         # Span the 429 share is measured over (whole seconds)
+        hookCutEvery: "5s"     # Minimum time between two cuts by the 429 share
     queueTimeBucket:
       start: 0.1
       factor: 2

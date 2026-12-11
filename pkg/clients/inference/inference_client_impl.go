@@ -45,6 +45,12 @@ func NewInferenceClient(config *HTTPClientConfig, logger logr.Logger) (*Inferenc
 	return &InferenceHTTPClient{client: client}, nil
 }
 
+// TryCounts returns the tries the client has sent (first tries and retries) and
+// how many of them got a 429 response.
+func (c *InferenceHTTPClient) TryCounts() (tries, refused int64) {
+	return c.client.TryCounts()
+}
+
 // Generate makes an inference request with automatic retry logic
 func (c *InferenceHTTPClient) Generate(ctx context.Context, req *GenerateRequest) (*GenerateResponse, *ClientError) {
 	logger := logr.FromContextOrDiscard(ctx)

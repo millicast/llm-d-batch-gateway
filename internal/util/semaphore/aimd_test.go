@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 )
@@ -311,6 +312,20 @@ func TestAIMDRetriedSuccess(t *testing.T) {
 		}
 	})
 
+	t.Run("with the hook controller on it does not reset the count", func(t *testing.T) {
+		hookCfg := cfg
+		hookCfg.HookController = true
+		c, _ := newTestController(hookCfg, 10)
+		for i := 0; i < 9; i++ {
+			c.RecordSuccess()
+		}
+		c.RecordRetriedSuccess()
+		c.RecordSuccess()
+		if got := c.Limit(); got != 11 {
+			t.Fatalf("Limit() = %d, want 11", got)
+		}
+	})
+
 	t.Run("neither cuts nor counts", func(t *testing.T) {
 		c, _ := newTestController(cfg, 10)
 		for i := 0; i < 10; i++ {
@@ -340,6 +355,122 @@ func TestAIMDRetriedSuccess(t *testing.T) {
 		c.RecordRateLimit("429") // the 9th result
 		if got := c.Limit(); got != 10 {
 			t.Fatalf("Limit() = %d, want 10 (cut held)", got)
+		}
+	})
+}
+
+func TestAIMDHookShare(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	hookCfg := AIMDConfig{
+		MinLimit:         5,
+		MaxLimit:         100,
+		BackoffFactor:    0.75,
+		AdditiveIncrease: 1,
+		HookController:   true,
+		HookHoldShare:    0.05,
+		HookCutShare:     0.20,
+		HookCutEvery:     5 * time.Second,
+	}
+	successes := func(c *AIMDController, n int) {
+		for i := 0; i < n; i++ {
+			c.RecordSuccess()
+		}
+	}
+
+	t.Run("below the hold share nothing changes", func(t *testing.T) {
+		c, _ := newTestController(hookCfg, 20)
+		successes(c, 19)
+		if c.ApplyHookShare(0.04, t0) {
+			t.Fatal("ApplyHookShare(0.04) = true, want false")
+		}
+		c.RecordSuccess()
+		if got := c.Limit(); got != 21 {
+			t.Fatalf("Limit() = %d, want 21 (the count kept going)", got)
+		}
+	})
+
+	t.Run("the hold share resets the success count", func(t *testing.T) {
+		c, _ := newTestController(hookCfg, 20)
+		successes(c, 19)
+		if c.ApplyHookShare(0.05, t0) {
+			t.Fatal("ApplyHookShare(0.05) = true, want false")
+		}
+		c.RecordSuccess()
+		if got := c.Limit(); got != 20 {
+			t.Fatalf("Limit() = %d, want 20 (count was reset)", got)
+		}
+		successes(c, 19)
+		if got := c.Limit(); got != 21 {
+			t.Fatalf("Limit() = %d, want 21", got)
+		}
+	})
+
+	t.Run("the cut share cuts by the factor and opens a window", func(t *testing.T) {
+		c, latest := newTestController(hookCfg, 20)
+		if !c.ApplyHookShare(0.20, t0) {
+			t.Fatal("ApplyHookShare(0.20) = false, want true")
+		}
+		if got := c.Limit(); got != 15 {
+			t.Fatalf("Limit() = %d, want 15", got)
+		}
+		if got := latest.Load(); got != 15 {
+			t.Fatalf("setFn got %d, want 15", got)
+		}
+		if c.RecordRateLimit("429") {
+			t.Fatal("RecordRateLimit after a hook cut = true, want false (window held)")
+		}
+		if got := c.Limit(); got != 15 {
+			t.Fatalf("Limit() = %d, want 15", got)
+		}
+	})
+
+	t.Run("paced by time: held inside HookCutEvery, cut at it", func(t *testing.T) {
+		c, _ := newTestController(hookCfg, 20)
+		c.ApplyHookShare(0.5, t0) // 20 → 15
+		successes(c, 10)
+		if c.ApplyHookShare(0.5, t0.Add(5*time.Second-time.Millisecond)) {
+			t.Fatal("cut inside HookCutEvery = true, want false")
+		}
+		if got := c.Limit(); got != 15 {
+			t.Fatalf("Limit() = %d, want 15", got)
+		}
+		c.RecordSuccess()
+		successes(c, 13)
+		if got := c.Limit(); got != 15 {
+			t.Fatalf("Limit() = %d, want 15 (the paced-out hold reset the count)", got)
+		}
+		if !c.ApplyHookShare(0.5, t0.Add(5*time.Second)) {
+			t.Fatal("cut at HookCutEvery = false, want true")
+		}
+		if got := c.Limit(); got != 11 {
+			t.Fatalf("Limit() = %d, want 11", got)
+		}
+	})
+
+	t.Run("a final-429 cut neither paces nor holds the hook cut", func(t *testing.T) {
+		c, _ := newTestController(hookCfg, 20)
+		if !c.RecordRateLimit("429") {
+			t.Fatal("RecordRateLimit = false, want true")
+		}
+		if !c.ApplyHookShare(0.5, t0) {
+			t.Fatal("ApplyHookShare = false, want true")
+		}
+		if got := c.Limit(); got != 11 {
+			t.Fatalf("Limit() = %d, want 11", got)
+		}
+	})
+
+	t.Run("a cut at min is applied without a change", func(t *testing.T) {
+		var calls atomic.Int32
+		c := NewAIMDController(hookCfg, 5, func(int) { calls.Add(1) }, logr.Discard())
+		if !c.ApplyHookShare(0.5, t0) {
+			t.Fatal("ApplyHookShare at min = false, want true")
+		}
+		if got := c.Limit(); got != 5 {
+			t.Fatalf("Limit() = %d, want 5", got)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("setFn called %d times, want 0", got)
 		}
 	})
 }

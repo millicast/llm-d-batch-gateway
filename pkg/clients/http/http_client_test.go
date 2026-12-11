@@ -1637,3 +1637,41 @@ func pemEncodeCert(derBytes []byte) []byte {
 		Bytes: derBytes,
 	})
 }
+
+func TestTryCounts(t *testing.T) {
+	tests := []struct {
+		name        string
+		statuses    []int
+		wantTries   int64
+		wantRefused int64
+	}{
+		{name: "two 429s then a 200", statuses: []int{429, 429, 200}, wantTries: 3, wantRefused: 2},
+		{name: "a 503 then a 200", statuses: []int{503, 200}, wantTries: 2, wantRefused: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.statuses[attempts.Add(1)-1])
+			}))
+			defer server.Close()
+
+			client, err := NewHTTPClient(Config{
+				BaseURL:        server.URL,
+				MaxRetries:     3,
+				InitialBackoff: time.Millisecond,
+				MaxBackoff:     10 * time.Millisecond,
+			}, testLogger(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.Post(context.Background(), "/test", nil, nil, ""); err != nil {
+				t.Fatal(err)
+			}
+			tries, refused := client.TryCounts()
+			if tries != tt.wantTries || refused != tt.wantRefused {
+				t.Fatalf("TryCounts() = (%d, %d), want (%d, %d)", tries, refused, tt.wantTries, tt.wantRefused)
+			}
+		})
+	}
+}

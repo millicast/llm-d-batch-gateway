@@ -675,6 +675,35 @@ func TestProcessorConfig_Validate_ConcurrencyAIMD(t *testing.T) {
 		}
 	})
 
+	t.Run("hook controller settings", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			mutate  func(a *AIMDConfig)
+			wantErr bool
+		}{
+			{name: "defaults with the controller on are valid", mutate: func(a *AIMDConfig) { a.HookController = true }},
+			{name: "hold 0 is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookHoldShare = 0 }, wantErr: true},
+			{name: "hold above cut is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookHoldShare = 0.3 }, wantErr: true},
+			{name: "cut above 1 is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookCutShare = 1.5 }, wantErr: true},
+			{name: "span 1500ms is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookSpan = 1500 * time.Millisecond }, wantErr: true},
+			{name: "span 0 is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookSpan = 0 }, wantErr: true},
+			{name: "cut_every 0 is refused", mutate: func(a *AIMDConfig) { a.HookController = true; a.HookCutEvery = 0 }, wantErr: true},
+			{name: "hold 0 is not checked with the controller off", mutate: func(a *AIMDConfig) { a.HookHoldShare = 0 }},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				c := NewConfig()
+				c.DispatchMode = DispatchModeSync
+				c.ModelGateways = validPerModelConfig()
+				tt.mutate(&c.Concurrency.AIMD)
+				err := c.Validate()
+				if (err != nil) != tt.wantErr {
+					t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+				}
+			})
+		}
+	})
+
 	t.Run("backoff factor out of range", func(t *testing.T) {
 		c := NewConfig()
 		c.DispatchMode = DispatchModeSync

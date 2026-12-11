@@ -77,9 +77,28 @@ func NewDroppedReasonContext(ctx context.Context) (context.Context, func() strin
 	}
 }
 
+// countingTransport counts every try sent through it (first tries and
+// retries) and every 429 response a try gets.
+type countingTransport struct {
+	next    http.RoundTripper
+	tries   *atomic.Int64
+	refused *atomic.Int64
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.tries.Add(1)
+	resp, err := t.next.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+		t.refused.Add(1)
+	}
+	return resp, err
+}
+
 // HTTPClient implements HTTP client with retry, TLS, and observability support
 type HTTPClient struct {
 	client    *resty.Client
+	tries     *atomic.Int64
+	refused   *atomic.Int64
 	transport *http.Transport // underlying transport (before OTel wrapping)
 	closeOnce sync.Once
 }
@@ -165,11 +184,16 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 	}
 	// Otherwise, TLSClientConfig stays nil = Go uses system root CAs + TLS 1.2+ defaults
 
-	client.SetTransport(otelhttp.NewTransport(transport,
-		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-			return "http-request"
-		}),
-	))
+	var tries, refused atomic.Int64
+	client.SetTransport(&countingTransport{
+		next: otelhttp.NewTransport(transport,
+			otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
+				return "http-request"
+			}),
+		),
+		tries:   &tries,
+		refused: &refused,
+	})
 
 	// Configure retry only if enabled
 	if config.MaxRetries > 0 {
@@ -215,8 +239,16 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 
 	return &HTTPClient{
 		client:    client,
+		tries:     &tries,
+		refused:   &refused,
 		transport: transport,
 	}, nil
+}
+
+// TryCounts returns the number of tries sent (first tries and retries) and how
+// many of them got a 429 response, since the client was created.
+func (c *HTTPClient) TryCounts() (tries, refused int64) {
+	return c.tries.Load(), c.refused.Load()
 }
 
 // Close releases resources held by the client by closing idle connections in the

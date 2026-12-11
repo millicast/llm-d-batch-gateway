@@ -464,6 +464,7 @@ const (
 	AIMDSignal429           = "429"
 	AIMDSignal5xx           = "5xx"
 	AIMDSignalCapacityRetry = "capacity_retry"
+	AIMDSignalHookShare     = "hook_share"
 )
 
 // E2E latency status labels. Must match the terminal states used in
