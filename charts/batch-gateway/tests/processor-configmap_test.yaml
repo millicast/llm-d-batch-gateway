@@ -235,7 +235,25 @@ tests:
           initialBackoff: "500ms"
           maxBackoff: "30s"
           tlsInsecureSkipVerify: false
+        "qwen":
+          url: "http://qwen-gw:8000"
+          requestTimeout: "5m"
+          maxRetries: 3
+          initialBackoff: "1s"
+          maxBackoff: "60s"
+          perEndpoint: 6
+          aimd:
+            min: 1
+            hookController: false
+            hookSpan: "10s"
     asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '"qwen":[\s\S]*per_endpoint: 6\n\s+aimd:\n\s+min: 1\n\s+hook_controller: false\n\s+hook_span: "10s"'
+      # Entries render in key order, so an entry-level key before "qwen" would be llama-3's or mistral's.
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\n {4}(per_endpoint|aimd):[\s\S]*"qwen":'
       - matchRegex:
           path: data["config.yaml"]
           pattern: '"llama-3":'

@@ -168,6 +168,52 @@ func TestNewPerModelResolver_SharesClientsForSameConfig(t *testing.T) {
 	}
 }
 
+func TestNewPerModelResolver_Limiter(t *testing.T) {
+	srv := newTestServer(t, nil)
+	defer srv.Close()
+
+	r, err := NewPerModelResolver(map[string]GatewayClientConfig{
+		"a": {URL: srv.URL},
+		"b": {URL: srv.URL},
+		"c": {URL: srv.URL, Limiter: "c"},
+		"d": {URL: srv.URL, Limiter: "d"},
+	}, testLogger(t))
+	if err != nil {
+		t.Fatalf("NewPerModelResolver: %v", err)
+	}
+
+	if got := len(r.Clients()); got != 3 {
+		t.Fatalf("len(Clients()) = %d, want 3", got)
+	}
+	if r.ClientFor("a") != r.ClientFor("b") {
+		t.Fatal("a and b have no Limiter and should share a client")
+	}
+	tests := []struct {
+		model       string
+		wantLabel   string
+		wantLimiter string
+	}{
+		{model: "a", wantLabel: srv.URL},
+		{model: "b", wantLabel: srv.URL},
+		{model: "c", wantLabel: srv.URL + "#c", wantLimiter: "c"},
+		{model: "d", wantLabel: srv.URL + "#d", wantLimiter: "d"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			client := r.ClientFor(tt.model)
+			if got := r.ClientLabel(client); got != tt.wantLabel {
+				t.Fatalf("ClientLabel() = %q, want %q", got, tt.wantLabel)
+			}
+			if got := r.ClientLimiter(client); got != tt.wantLimiter {
+				t.Fatalf("ClientLimiter() = %q, want %q", got, tt.wantLimiter)
+			}
+		})
+	}
+	if r.ClientFor("c") == r.ClientFor("d") {
+		t.Fatal("c and d have different Limiters and must not share a client")
+	}
+}
+
 func TestNewPerModelResolver_SameURLDifferentKey_DifferentClients(t *testing.T) {
 	srv := newTestServer(t, nil)
 	defer srv.Close()

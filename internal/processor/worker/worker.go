@@ -266,49 +266,52 @@ func (p *Processor) initConcurrencyControls(logger logr.Logger, stopAccepting co
 
 	clients := p.inference.Clients()
 	p.endpointLimits = make(map[inference.InferenceClient]*endpointLimit, len(clients))
+	aimdEndpoints := 0
 	for _, client := range clients {
+		perEndpoint, aimdCfg := p.cfg.LimitsFor(p.inference.ClientLimiter(client))
 		epLabel := p.inference.ClientLabel(client)
-		epSem, epErr := semaphore.NewAdaptive(cc.PerEndpoint, makeGuard("endpoint-concurrency"))
+		epSem, epErr := semaphore.NewAdaptive(perEndpoint, makeGuard("endpoint-concurrency"))
 		if epErr != nil {
-			return fmt.Errorf("endpoint semaphore (concurrency.per_endpoint=%d): %w", cc.PerEndpoint, epErr)
+			return fmt.Errorf("endpoint semaphore (per_endpoint=%d): %w", perEndpoint, epErr)
 		}
 		var epAIMD *semaphore.AIMDController
-		if cc.AIMD.Enabled {
+		if aimdCfg.Enabled {
+			aimdEndpoints++
 			epAIMD = semaphore.NewAIMDController(
 				semaphore.AIMDConfig{
-					MinLimit:         cc.AIMD.Min,
-					MaxLimit:         cc.PerEndpoint,
-					BackoffFactor:    cc.AIMD.BackoffFactor,
-					AdditiveIncrease: cc.AIMD.AdditiveIncrease,
-					HookController:   cc.AIMD.HookController,
-					HookHoldShare:    cc.AIMD.HookHoldShare,
-					HookCutShare:     cc.AIMD.HookCutShare,
-					HookCutEvery:     cc.AIMD.HookCutEvery,
+					MinLimit:         aimdCfg.Min,
+					MaxLimit:         perEndpoint,
+					BackoffFactor:    aimdCfg.BackoffFactor,
+					AdditiveIncrease: aimdCfg.AdditiveIncrease,
+					HookController:   aimdCfg.HookController,
+					HookHoldShare:    aimdCfg.HookHoldShare,
+					HookCutShare:     aimdCfg.HookCutShare,
+					HookCutEvery:     aimdCfg.HookCutEvery,
 				},
-				cc.PerEndpoint,
+				perEndpoint,
 				func(limit int) { epSem.SetLimit(limit) },
 				logger.WithValues("endpoint", epLabel),
 			)
-			metrics.SetAIMDConcurrencyLimit(epLabel, float64(cc.PerEndpoint))
+			metrics.SetAIMDConcurrencyLimit(epLabel, float64(perEndpoint))
 		}
 		ep := &endpointLimit{sem: epSem, aimd: epAIMD, label: epLabel}
-		if epAIMD != nil && cc.AIMD.HookController {
+		if epAIMD != nil && aimdCfg.HookController {
 			if counter, ok := client.(inference.TryCounter); ok {
-				ep.hook = semaphore.NewHookShare(int(cc.AIMD.HookSpan / time.Second))
+				ep.hook = semaphore.NewHookShare(int(aimdCfg.HookSpan / time.Second))
 				ep.tryCounts = counter.TryCounts
 			} else {
-				logger.Info("WARNING: concurrency.aimd.hook_controller is on, but this endpoint's client cannot count its tries, so the 429-share controller is off for it", "endpoint", epLabel)
+				logger.Info("WARNING: hook_controller is on, but this endpoint's client cannot count its tries, so the 429-share controller is off for it", "endpoint", epLabel)
 			}
 		}
 		p.endpointLimits[client] = ep
 	}
 	const highCardinalityThreshold = 50
-	if cc.AIMD.Enabled && len(clients) > highCardinalityThreshold {
+	if aimdEndpoints > highCardinalityThreshold {
 		logger.Info("AIMD metrics may cause high cardinality: "+
 			"each endpoint creates up to 6 time series (1 gauge + 1 increase counter + up to 4 decrease counters by signal); "+
 			"verify your TSDB can handle the load or reduce the number of distinct gateway endpoints in config",
-			"num_endpoints", len(clients),
-			"estimated_series", len(clients)*6,
+			"num_endpoints", aimdEndpoints,
+			"estimated_series", aimdEndpoints*6,
 		)
 	}
 	logger.V(logging.INFO).Info(

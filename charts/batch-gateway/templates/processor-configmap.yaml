@@ -157,6 +157,39 @@ data:
         {{- if $cfg.tlsClientKeyFile }}
         tls_client_key_file: {{ $cfg.tlsClientKeyFile | quote }}
         {{- end }}
+        {{- if hasKey $cfg "perEndpoint" }}
+        per_endpoint: {{ $cfg.perEndpoint }}
+        {{- end }}
+        {{- with $cfg.aimd }}
+        aimd:
+          {{- if hasKey . "enabled" }}
+          enabled: {{ .enabled }}
+          {{- end }}
+          {{- if hasKey . "min" }}
+          min: {{ .min }}
+          {{- end }}
+          {{- if hasKey . "backoffFactor" }}
+          backoff_factor: {{ .backoffFactor }}
+          {{- end }}
+          {{- if hasKey . "additiveIncrease" }}
+          additive_increase: {{ .additiveIncrease }}
+          {{- end }}
+          {{- if hasKey . "hookController" }}
+          hook_controller: {{ .hookController }}
+          {{- end }}
+          {{- if hasKey . "hookHoldShare" }}
+          hook_hold_share: {{ .hookHoldShare }}
+          {{- end }}
+          {{- if hasKey . "hookCutShare" }}
+          hook_cut_share: {{ .hookCutShare }}
+          {{- end }}
+          {{- if hasKey . "hookSpan" }}
+          hook_span: {{ .hookSpan | quote }}
+          {{- end }}
+          {{- if hasKey . "hookCutEvery" }}
+          hook_cut_every: {{ .hookCutEvery | quote }}
+          {{- end }}
+        {{- end }}
       {{- end }}
     {{- end }}
 

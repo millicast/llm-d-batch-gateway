@@ -42,3 +42,20 @@ starts at upstream's tag `v1.1.0` (aa4af7c). `main` stays upstream's. Each patch
   `internal/processor/worker/worker.go` (the ticker; a warning when a client cannot count),
   `pkg/clients/http/http_client.go` (`TryCounts`), `pkg/clients/inference/inference_client_interface.go`
   (`TryCounter`), `pkg/clients/inference/inference_client_impl.go`, `internal/processor/config/config.go`, the chart.
+
+## P7: per-model limits
+
+- **Rule:** a `model_gateways` entry may set `per_endpoint`, and under `aimd` any key of `concurrency.aimd`
+  (`enabled`, `min`, `backoff_factor`, `additive_increase` and patch 15's `hook_*` keys). Each unset key keeps
+  `concurrency`'s value. An entry that sets `per_endpoint` or any `aimd` key gets its own HTTP client and limiter,
+  labelled `<url>#<key>` in metrics and logs. So models behind one URL each get a limiter sized to their own pool, with
+  their own floor: a one-pod pool may set `min: 1`. Entries that set neither share as at v1.1.0: identical entries use
+  one client and one limiter at `concurrency`'s values.
+- **Validation:** each such entry's merged values must pass `concurrency`'s checks (`min` ≤ its `per_endpoint` ≤
+  `concurrency.global`, and so on), and the errors name the entry. `global_inference_gateway` refuses both keys.
+- **Chart:** each `modelGateways` entry takes `perEndpoint` and an `aimd` block (camelCase keys), each rendered only
+  when set.
+- **Depends on:** patch 15, whose keys are among the entry's.
+- **Files:** `internal/processor/config/config.go` (`AIMDOverrides`, `LimitsFor`, `OwnsLimiter`),
+  `pkg/clients/inference/inference_client_resolver.go` (`Limiter`, `ClientLimiter`),
+  `internal/processor/worker/worker.go`, the chart.

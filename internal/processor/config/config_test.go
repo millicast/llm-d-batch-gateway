@@ -837,6 +837,17 @@ model_gateways:
     initial_backoff: 250ms
     max_backoff: 10s
     tls_insecure_skip_verify: true
+  "limited":
+    url: "http://example:8002"
+    request_timeout: 30s
+    max_retries: 3
+    initial_backoff: 1s
+    max_backoff: 10s
+    per_endpoint: 6
+    aimd:
+      min: 1
+      hook_controller: true
+      hook_span: 10s
 default_output_expiration_seconds: 86400
 send_fairness_header: true
 tenant_metadata_key: userid
@@ -914,6 +925,17 @@ db_client:
 	}
 	if !gw.TLSInsecureSkipVerify {
 		t.Fatalf("llama-3 TLSInsecureSkipVerify = false, want true")
+	}
+	if gw.PerEndpoint != nil || gw.AIMD != nil {
+		t.Fatalf("llama-3 per_endpoint/aimd = %v/%v, want nil", gw.PerEndpoint, gw.AIMD)
+	}
+	limited := c.ModelGateways["limited"]
+	if limited.PerEndpoint == nil || *limited.PerEndpoint != 6 {
+		t.Fatalf("limited PerEndpoint = %v, want 6", limited.PerEndpoint)
+	}
+	if o := limited.AIMD; o == nil || o.Min == nil || *o.Min != 1 || o.HookController == nil || !*o.HookController ||
+		o.HookSpan == nil || *o.HookSpan != 10*time.Second || o.BackoffFactor != nil {
+		t.Fatalf("limited AIMD = %+v, want min 1, hook_controller true, hook_span 10s", o)
 	}
 
 	if c.DefaultOutputExpirationSeconds != 86400 {
@@ -1674,4 +1696,161 @@ func TestResolveModelGateways_Async(t *testing.T) {
 			t.Error("expected PerModel to be populated in sync mode")
 		}
 	})
+}
+
+func TestProcessorConfig_LimitsFor(t *testing.T) {
+	c := NewConfig()
+	c.Concurrency.PerEndpoint = 100
+	c.Concurrency.AIMD = AIMDConfig{
+		Enabled:          true,
+		Min:              5,
+		BackoffFactor:    0.75,
+		AdditiveIncrease: 15,
+		HookHoldShare:    0.05,
+		HookCutShare:     0.20,
+		HookSpan:         5 * time.Second,
+		HookCutEvery:     5 * time.Second,
+	}
+	global := c.Concurrency.AIMD
+	c.ModelGateways = map[string]ModelGatewayConfig{
+		"plain":      {URL: "http://gw:8000"},
+		"empty-aimd": {URL: "http://gw:8000", AIMD: &AIMDOverrides{}},
+		"cap-only":   {URL: "http://gw:8000", PerEndpoint: ptr.To(6)},
+		"both": {
+			URL:         "http://gw:8000",
+			PerEndpoint: ptr.To(6),
+			AIMD:        &AIMDOverrides{Min: ptr.To(1), HookController: ptr.To(true)},
+		},
+	}
+
+	withOverrides := global
+	withOverrides.Min = 1
+	withOverrides.HookController = true
+
+	tests := []struct {
+		name        string
+		key         string
+		wantPerEp   int
+		wantAIMD    AIMDConfig
+		wantOwnsLim bool
+	}{
+		{name: "an entry with no keys gets the global values", key: "plain", wantPerEp: 100, wantAIMD: global},
+		{name: "an empty aimd block owns no limiter", key: "empty-aimd", wantPerEp: 100, wantAIMD: global},
+		{name: "per_endpoint only keeps the global aimd", key: "cap-only", wantPerEp: 6, wantAIMD: global, wantOwnsLim: true},
+		{name: "aimd keys replace only what they set", key: "both", wantPerEp: 6, wantAIMD: withOverrides, wantOwnsLim: true},
+		{name: "an empty key gives the global values", key: "", wantPerEp: 100, wantAIMD: global},
+		{name: "an unknown key gives the global values", key: "nope", wantPerEp: 100, wantAIMD: global},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			perEp, aimd := c.LimitsFor(tt.key)
+			if perEp != tt.wantPerEp {
+				t.Fatalf("per_endpoint = %d, want %d", perEp, tt.wantPerEp)
+			}
+			if aimd != tt.wantAIMD {
+				t.Fatalf("aimd = %+v, want %+v", aimd, tt.wantAIMD)
+			}
+			if got := c.ModelGateways[tt.key].OwnsLimiter(); got != tt.wantOwnsLim {
+				t.Fatalf("OwnsLimiter() = %v, want %v", got, tt.wantOwnsLim)
+			}
+		})
+	}
+}
+
+func TestProcessorConfig_Validate_GatewayLimits(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(gw *ModelGatewayConfig)
+		wantErr string
+	}{
+		{name: "an entry with neither key is valid", mutate: func(gw *ModelGatewayConfig) {}},
+		{
+			name: "a small pool with its own min is valid",
+			mutate: func(gw *ModelGatewayConfig) {
+				gw.PerEndpoint = ptr.To(6)
+				gw.AIMD = &AIMDOverrides{Min: ptr.To(1)}
+			},
+		},
+		{
+			name:    "per_endpoint 0 is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.PerEndpoint = ptr.To(0) },
+			wantErr: "model_gateways[llama-3]",
+		},
+		{
+			name:    "per_endpoint above concurrency.global is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.PerEndpoint = ptr.To(101) },
+			wantErr: "model_gateways[llama-3]",
+		},
+		{
+			name:    "per_endpoint below the merged min is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.PerEndpoint = ptr.To(4) },
+			wantErr: "model_gateways[llama-3]",
+		},
+		{
+			name:    "backoff_factor 1 is refused",
+			mutate:  func(gw *ModelGatewayConfig) { gw.AIMD = &AIMDOverrides{BackoffFactor: ptr.To(1.0)} },
+			wantErr: "model_gateways[llama-3]",
+		},
+		{
+			name: "hook hold above cut is refused",
+			mutate: func(gw *ModelGatewayConfig) {
+				gw.AIMD = &AIMDOverrides{HookController: ptr.To(true), HookHoldShare: ptr.To(0.5)}
+			},
+			wantErr: "model_gateways[llama-3]",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewConfig()
+			c.DispatchMode = DispatchModeSync
+			c.Concurrency.Global = 100
+			c.Concurrency.PerEndpoint = 10
+			c.ModelGateways = validPerModelConfig()
+			gw := c.ModelGateways["llama-3"]
+			tt.mutate(&gw)
+			c.ModelGateways["llama-3"] = gw
+			err := c.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Validate() error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	t.Run("global_inference_gateway with per_endpoint is refused", func(t *testing.T) {
+		c := NewConfig()
+		c.DispatchMode = DispatchModeSync
+		gw := validGlobalConfig()
+		gw.PerEndpoint = ptr.To(6)
+		c.GlobalInferenceGateway = gw
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "global_inference_gateway: per_endpoint and aimd are for model_gateways entries") {
+			t.Fatalf("Validate() error = %v", err)
+		}
+	})
+}
+
+func TestResolveModelGateways_Limiter(t *testing.T) {
+	c := NewConfig()
+	c.DispatchMode = DispatchModeSync
+	c.ModelGateways = validPerModelConfig()
+	owner := c.ModelGateways["llama-3"]
+	owner.PerEndpoint = ptr.To(6)
+	c.ModelGateways["owner"] = owner
+
+	resolved, err := ResolveModelGateways(c)
+	if err != nil {
+		t.Fatalf("ResolveModelGateways() error: %v", err)
+	}
+	if got := resolved.PerModel["owner"].Limiter; got != "owner" {
+		t.Fatalf("owner Limiter = %q, want %q", got, "owner")
+	}
+	if got := resolved.PerModel["llama-3"].Limiter; got != "" {
+		t.Fatalf("plain Limiter = %q, want empty", got)
+	}
 }
