@@ -32,6 +32,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1636,4 +1638,48 @@ func pemEncodeCert(derBytes []byte) []byte {
 		Type:  "CERTIFICATE",
 		Bytes: derBytes,
 	})
+}
+
+func TestAttemptHeader(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxRetries int
+		statuses   []int
+		want       []string
+	}{
+		{name: "retries are numbered 1, 2, 3", maxRetries: 3, statuses: []int{503, 503, 200}, want: []string{"1", "2", "3"}},
+		{name: "a client without retries sends 1", maxRetries: 0, statuses: []int{200}, want: []string{"1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				got = append(got, r.Header.Get("x-attempt"))
+				status := tt.statuses[len(got)-1]
+				mu.Unlock()
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+
+			client, err := NewHTTPClient(Config{
+				BaseURL:        server.URL,
+				MaxRetries:     tt.maxRetries,
+				InitialBackoff: time.Millisecond,
+				MaxBackoff:     10 * time.Millisecond,
+			}, testLogger(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.Post(context.Background(), "/test", nil, nil, ""); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("x-attempt = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }

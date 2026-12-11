@@ -40,6 +40,7 @@ const (
 	HeaderNameReqID       string = "X-Request-ID"
 	HeaderNameContentType string = "Content-Type"
 	HeaderDroppedReason   string = "x-llm-d-request-dropped-reason"
+	HeaderNameAttempt     string = "x-attempt"
 
 	DroppedReasonTTLExpired = "rejected-ttl-expired"
 
@@ -170,6 +171,12 @@ func NewHTTPClient(config Config, logger logr.Logger) (*HTTPClient, error) {
 			return "http-request"
 		}),
 	))
+
+	// Every try carries its number: 1 on the first send, +1 on each resend.
+	client.OnBeforeRequest(func(_ *resty.Client, r *resty.Request) error {
+		r.Header.Set(HeaderNameAttempt, strconv.Itoa(r.Attempt))
+		return nil
+	})
 
 	// Configure retry only if enabled
 	if config.MaxRetries > 0 {
